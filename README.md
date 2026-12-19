@@ -174,7 +174,7 @@ DOCKER_HOST=unix://$HOME/.socktainer/container.sock docker images
 ## Requirements 📋
 
 - **macOS 26 (Tahoe) on Apple Silicon (arm64)** Apple’s container APIs only work on arm64 Macs 🍏💻
-- **Apple Container 1.6.0**
+- **Apple Container 1.8.0**
 
 ---
 
@@ -299,13 +299,15 @@ services:
 
 ### Volume compatibility — Postgres
 
-Apple Container's EXT4 volumes always contain `/lost+found`, which causes
-`initdb` to fail with "directory exists but is not empty". Socktainer
-automatically removes it when a Postgres container is created, before
-`initdb` runs.
+New Apple Container volumes contain `/lost+found`, which can prevent Postgres
+from initializing its data directory. When filling an empty volume, Socktainer
+removes the empty `/lost+found` directory and copies files from the image.
+It preserves the volume's EXT4 journal, including the default ordered mode
+in Apple Container 1.8.0. Volumes created without a journal keep that setting.
 
-**Opt out** — set `SOCKTAINER_CLEAN_VOLUMES=false` globally, or label a
-specific volume with `socktainer.clean-volumes=false`.
+Socktainer skips this step if the volume holds data, another container uses it,
+or the image cannot be verified as empty and clean. To skip it explicitly, use
+`-v name:/path:nocopy` or `volume-nocopy` with `--mount`.
 
 ### Loopback URLs in environment variables
 

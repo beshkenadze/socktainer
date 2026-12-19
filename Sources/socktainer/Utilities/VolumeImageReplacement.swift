@@ -23,7 +23,10 @@ enum VolumeImageReplacement {
         try requireReplaceable(imagePath)
 
         let attributes = try FileManager.default.attributesOfItem(atPath: imagePath)
-        let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+        guard let size = (attributes[.size] as? NSNumber)?.uint64Value, size >= 4 * 1024 * 1024 else {
+            throw Refused(reason: "cannot determine the volume size for \(imagePath)")
+        }
+        let journal = try journalConfig(imagePath: imagePath, imageSize: size)
         let destination = URL(fileURLWithPath: imagePath)
         let staging = destination.deletingLastPathComponent().appendingPathComponent("rebuild-\(UUID().uuidString).img")
         var placed = false
@@ -31,7 +34,9 @@ enum VolumeImageReplacement {
             if !placed { try? FileManager.default.removeItem(at: staging) }
         }
 
-        let formatter = try EXT4.Formatter(FilePath(staging.path), blockSize: 4096, minDiskSize: max(size, 4 * 1024 * 1024))
+        // The formatter adds the journal to the usable size. Count it only once.
+        let formatter = try EXT4.Formatter(
+            FilePath(staging.path), blockSize: 4096, minDiskSize: size - (journal?.size ?? 0), journal: journal)
         try build(formatter)
         try formatter.close()
 
@@ -39,6 +44,27 @@ enum VolumeImageReplacement {
         try requireReplaceable(imagePath)
         _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging)
         placed = true
+    }
+
+    private static func journalConfig(imagePath: String, imageSize: UInt64) throws -> EXT4.JournalConfig? {
+        let sb = try EXT4.EXT4Reader(blockDevice: FilePath(imagePath)).superBlock
+        guard sb.featureCompat & 0x4 != 0 else { return nil }  // EXT4_FEATURE_COMPAT_HAS_JOURNAL
+
+        // The last two words of the internal journal inode backup hold i_size_high and i_size_low.
+        let bytes = UInt64(sb.journalBlocks.15) << 32 | UInt64(sb.journalBlocks.16)
+        guard sb.journalDev == 0, sb.journalInum == 8, sb.journalBackupType == 1,
+            bytes > 0, bytes < imageSize, bytes.isMultiple(of: 4096)
+        else {
+            throw Refused(reason: "cannot preserve the ext4 journal of \(imagePath)")
+        }
+        let mode: EXT4.JournalConfig.JournalMode? =
+            switch sb.defaultMountOpts & 0x60 {
+            case 0x20: .journal
+            case 0x40: .ordered
+            case 0x60: .writeback
+            default: nil
+            }
+        return EXT4.JournalConfig(size: bytes, defaultMode: mode)
     }
 
     private static func requireReplaceable(_ imagePath: String) throws {

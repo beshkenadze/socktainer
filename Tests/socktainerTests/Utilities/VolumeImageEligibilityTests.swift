@@ -175,6 +175,25 @@ import Testing
 
     // MARK: The writers leave every image that is not shown to be empty and clean as it is.
 
+    @Test("invalid journal metadata leaves the original volume untouched", arguments: [UInt8(0), 255])
+    func refusesInvalidJournalSize(highByte: UInt8) throws {
+        let scratch = try Scratch()
+        let image = scratch.path("volume.img")
+        let formatter = try EXT4.Formatter(
+            FilePath(image), minDiskSize: 8 * 1024 * 1024, journal: .init(defaultMode: .ordered))
+        try formatter.close()
+        // The last two words of s_jnl_blocks are the journal inode's high and low size.
+        try patchSuperblock(image, offset: 0x10C + 15 * 4, bytes: [0, 0, 0, highByte, 0, 0, 0, 0])
+        let before = try state(image)
+
+        #expect(throws: VolumeImageReplacement.Refused.self) {
+            try VolumeImageReplacement.replace(imagePath: image) { _ in
+                Issue.record("Rebuilding started with an invalid journal size")
+            }
+        }
+        #expect(try state(image) == before)
+    }
+
     @Test("the copy-up leaves the image as it is", arguments: Shape.allCases)
     func copyUpRefuses(_ shape: Shape) throws {
         let scratch = try Scratch()

@@ -78,6 +78,45 @@ final class VolumeCopyUpTests {
         #expect(!entries.contains("lost+found"))
     }
 
+    @Test(
+        "copy-up preserves the journal mode, journal size and volume size",
+        arguments: [
+            nil,
+            EXT4.JournalConfig(defaultMode: .ordered),
+            EXT4.JournalConfig(size: 8 * 1024 * 1024, defaultMode: .writeback),
+            EXT4.JournalConfig(defaultMode: .journal),
+            EXT4.JournalConfig(),
+        ])
+    func keepsJournal(journal: EXT4.JournalConfig?) throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        try fixture.makeVolume(journal: journal)
+        try fixture.makeRootfs { formatter in
+            try formatter.create(path: FilePath("/data"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o755))
+            try fixture.writeFile(formatter, "/data/seed", "hello", mode: 0o640)
+        }
+
+        let path = FilePath(fixture.volume.path)
+        let before = try EXT4.EXT4Reader(blockDevice: path).superBlock
+        let size = try fixture.volume.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        #expect((before.featureCompat & 4 != 0) == (journal != nil))
+        for source in ["/missing", "/data"] {
+            try VolumeCopyUp.populate(
+                volumeImagePath: fixture.volume.path, fromRootfs: fixture.rootfs.path,
+                sourcePath: source, logger: logger)
+            let reader = try EXT4.EXT4Reader(blockDevice: path)
+            let after = reader.superBlock
+            #expect(after.featureCompat & 4 == before.featureCompat & 4)
+            #expect(after.defaultMountOpts == before.defaultMountOpts)
+            #expect(after.journalBlocks.15 == before.journalBlocks.15)
+            #expect(after.journalBlocks.16 == before.journalBlocks.16)
+            #expect(try fixture.volume.resourceValues(forKeys: [.fileSizeKey]).fileSize == size)
+            #expect(!reader.exists(FilePath("/lost+found")))
+        }
+        let filled = try EXT4.EXT4Reader(blockDevice: path)
+        #expect(try filled.readFile(at: FilePath("/seed")) == Data("hello".utf8))
+    }
+
     @Test("nested directories and symlinks survive the copy")
     func copiesTreeAndSymlinks() throws {
         let fixture = CopyUpFixture()
@@ -187,8 +226,8 @@ private struct CopyUpFixture {
     }
 
     /// A volume as Apple Container hands it over: empty apart from /lost+found.
-    func makeVolume() throws {
-        let formatter = try EXT4.Formatter(FilePath(volume.path), blockSize: 4096, minDiskSize: 8 * 1024 * 1024)
+    func makeVolume(journal: EXT4.JournalConfig? = nil) throws {
+        let formatter = try EXT4.Formatter(FilePath(volume.path), blockSize: 4096, minDiskSize: 8 * 1024 * 1024, journal: journal)
         try formatter.close()
     }
 
