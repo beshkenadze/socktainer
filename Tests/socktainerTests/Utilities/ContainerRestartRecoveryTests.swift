@@ -669,6 +669,29 @@ struct ContainerRestartRecoveryTests {
         #expect(persisted[hexId] == nil)
     }
 
+    @Test("A foreign clear before recovery reaches its own clear cannot restore the preceding exit")
+    func foreignClearAfterBootstrapFailureDoesNotRestore() async throws {
+        let snapshot = try recoverySnapshot(policy: "always")
+        let hexId = DockerContainerID.hexId(for: snapshot)
+        let exits = ContainerExitCodeStore()
+        await exits.set(id: snapshot.id, code: 7)
+        await exits.set(id: hexId, code: 7)
+        let nativeGeneration = await exits.currentGeneration(id: snapshot.id)
+        let hexGeneration = await exits.currentGeneration(id: hexId)
+        let store = RestartPolicyOverrideStore()
+        try await store.recordStarted(id: hexId)
+        let client = RecoveryClient(snapshot: snapshot, exits: exits, startFailure: .bootstrapWithForeignClear)
+
+        let report = await recover(client: client, store: store, exits: exits)
+
+        #expect(report.failed.map(\.id) == [hexId])
+        #expect(try await client.getContainer(id: snapshot.id)?.status == .stopped)
+        #expect(await exits.currentGeneration(id: snapshot.id) == nativeGeneration + 1)
+        #expect(await exits.currentGeneration(id: hexId) == hexGeneration + 1)
+        #expect(await exits.get(id: snapshot.id) == nil)
+        #expect(await exits.get(id: hexId) == nil)
+    }
+
     @Test("A single exit key is restored only if both generations still belong to the attempted start", arguments: [false, true], [false, true])
     func recoveryWithOneExitKey(hexOnly: Bool, newerStart: Bool) async throws {
         let snapshot = try recoverySnapshot(policy: "always")
@@ -781,6 +804,7 @@ private actor RecoveryExitGate {
 
 private actor RecoveryClient: ClientContainerProtocol {
     enum StartFailure {
+        case bootstrapWithForeignClear
         case running
         case deleted(staleLookup: Bool)
         case superseded(key: String)
@@ -811,6 +835,13 @@ private actor RecoveryClient: ClientContainerProtocol {
     func prepareForStart(container: ContainerSnapshot) async throws {}
     func start(id: String, detachKeys: String?) async throws {
         startCount += 1
+        if case .bootstrapWithForeignClear = startFailure {
+            // Bootstrap fails before the start clears any exits. A concurrent delete clears
+            // both generations, but the follow-up lookup still sees the stopped snapshot.
+            await exits.remove(id: snapshot.id)
+            await exits.remove(id: DockerContainerID.hexId(for: snapshot))
+            throw RecoveryTestError.startFailed
+        }
         await exits.clearForStart(nativeId: snapshot.id, hexId: DockerContainerID.hexId(for: snapshot))
         switch startFailure {
         case .running: snapshot.status = .running
@@ -819,7 +850,7 @@ private actor RecoveryClient: ClientContainerProtocol {
             await exits.remove(id: DockerContainerID.hexId(for: snapshot))
             gone = !staleLookup
         case .superseded(let key): await exits.clearForStart(nativeId: key, hexId: key)
-        case nil: break
+        case .bootstrapWithForeignClear, nil: break
         }
         if failStart || startFailure != nil { throw RecoveryTestError.startFailed }
         snapshot.status = .running
