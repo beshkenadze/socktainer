@@ -3,6 +3,7 @@ import ContainerizationArchive
 import ContainerizationEXT4
 import Foundation
 import Logging
+import Synchronization
 import SystemPackage
 import Testing
 
@@ -129,19 +130,49 @@ final class VolumeCopyUpTests {
         let first = try fixture.makeVolumeContainer(id: "first")
         let second = try fixture.makeVolumeContainer(id: "second")
         let copies = ReadCounter()
+        let inCopy = Mutex(false)
+        let (copyStarted, announceCopy) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let (secondReady, announceSecond) = AsyncStream<Void>.makeStream()
         let logger = self.logger
         await withTaskGroup(of: Void.self) { group in
-            for created in [first, second] {
-                group.addTask {
-                    await ContainerCreateRoute.populateEmptyVolumes(
-                        fixture.candidates, for: created, logger: logger, appSupport: fixture.directory,
-                        listContainers: { [first, second] },
-                        fileContents: { reader, path, size in
-                            copies.increment()
-                            return VolumeCopyUp.ext4FileContents(reader, path, size)
+            group.addTask {
+                defer { announceCopy.finish() }
+                await ContainerCreateRoute.populateEmptyVolumes(
+                    fixture.candidates, for: first, logger: logger, appSupport: fixture.directory,
+                    listContainers: {
+                        if inCopy.withLock({ $0 }) {
+                            // Keep the first copy in flight before replacement while the
+                            // second request attempts admission. Neither wait pins a worker.
+                            var ready = secondReady.makeAsyncIterator()
+                            _ = await ready.next()
+                            try await Task.sleep(for: .seconds(1))
+                            inCopy.withLock { $0 = false }
                         }
-                    )
-                }
+                        return [first, second]
+                    },
+                    fileContents: { reader, path, size in
+                        copies.increment()
+                        inCopy.withLock { $0 = true }
+                        announceCopy.yield(())
+                        return VolumeCopyUp.ext4FileContents(reader, path, size)
+                    }
+                )
+            }
+            group.addTask {
+                var started = copyStarted.makeAsyncIterator()
+                guard await started.next() != nil else { return }
+                announceSecond.finish()
+                await ContainerCreateRoute.populateEmptyVolumes(
+                    fixture.candidates, for: second, logger: logger, appSupport: fixture.directory,
+                    listContainers: {
+                        #expect(!inCopy.withLock { $0 }, "the second create listed containers during the first copy")
+                        return [first, second]
+                    },
+                    fileContents: { reader, path, size in
+                        copies.increment()
+                        return VolumeCopyUp.ext4FileContents(reader, path, size)
+                    }
+                )
             }
         }
         #expect(copies.count == 1)

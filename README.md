@@ -334,6 +334,9 @@ Apple Container creates EXT4 volumes with a `/lost+found` directory. When
 Socktainer prepares an empty volume during copy-up, it removes this directory
 from the replacement image so Postgres can initialize its data directory.
 Socktainer skips copy-up when another container may have the image open.
+A start failure after VM bootstrap can leave the VM booted while the runtime
+reports the container as stopped. In that case, copy-up can still replace an
+image the VM has open.
 
 ### Loopback URLs in environment variables
 
