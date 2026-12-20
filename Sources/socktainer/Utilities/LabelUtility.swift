@@ -99,6 +99,7 @@ enum LabelNormalization {
             HealthCheckManager.healthcheckLabel,
             RestartPolicyManager.label,
             ContainerAliasCleanup.dnsNamesLabel,
+            NetworkScopedDNSNames.label,
         ]
     }
 

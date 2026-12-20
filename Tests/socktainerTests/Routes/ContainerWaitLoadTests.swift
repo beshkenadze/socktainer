@@ -13,7 +13,7 @@ import VaporTesting
 
 @Suite("Container wait fallback load")
 struct ContainerWaitLoadTests {
-    @Test("an already recorded exit returns without a fallback poll", arguments: [ContainerWaitCondition.notRunning, .nextExit, .removed])
+    @Test("an already recorded exit returns without a fallback poll", arguments: [ContainerWaitCondition.notRunning, .removed])
     func recordedExitReturnsImmediately(condition: ContainerWaitCondition) async throws {
         let id = UUID().uuidString
         await ContainerExitCodeStore.shared.set(id: id, code: 7)
@@ -23,6 +23,28 @@ struct ContainerWaitLoadTests {
         #expect(result.StatusCode == 7)
         #expect(await base.getCalls == (condition == .removed ? 1 : 0))
         await ContainerExitCodeStore.shared.remove(id: id)
+    }
+
+    @Test("next-exit ignores the recorded exit of the previous run")
+    func nextExitWaitsForAnotherRun() async throws {
+        let id = UUID().uuidString
+        let store = ContainerExitCodeStore.shared
+        await store.set(id: id, code: 7)
+        let base = StaticSnapshotClientMock(snapshot: try makeContainerSnapshot(nativeId: id, networks: [], labels: [:]))
+        let enteredLookup = WaitCompletion()
+        let waiter = Task {
+            defer { Task { await enteredLookup.finish() } }
+            return try await ClientContainerService.waitForExit(id: id, condition: .nextExit) {
+                await enteredLookup.finish()
+                return try await base.getContainer(id: $0)
+            }
+        }
+        defer { waiter.cancel() }
+        await enteredLookup.wait()
+        await store.remove(id: id)
+        await store.set(id: id, code: 23)
+        #expect(try await waiter.value.StatusCode == 23)
+        await store.remove(id: id)
     }
 
     @Test("unbounded exit and removal polling obeys the one-second interval", arguments: [ContainerWaitCondition.notRunning, .nextExit, .removed])

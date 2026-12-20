@@ -124,28 +124,9 @@ extension ContainerCreateRoute {
                 throw Abort(.badRequest, reason: cpuValidationError)
             }
 
-            var dockerSockCandidates: [(source: String, target: String)] = []
-            for bind in body.HostConfig?.Binds ?? [] {
-                if let components = DockerSocketRelay.bindComponents(bind) {
-                    dockerSockCandidates.append(components)
-                }
-            }
-            for mount in body.HostConfig?.Mounts ?? [] where mount.MountType.lowercased() == "bind" {
-                dockerSockCandidates.append((source: mount.Source, target: mount.Target))
-            }
-            let dockerSockRelay = DockerSocketRelay.detect(candidates: dockerSockCandidates, controlSocketPath: controlSocketPath)
-            let hostBinds =
-                dockerSockRelay == nil
-                ? body.HostConfig?.Binds
-                : body.HostConfig?.Binds?.filter {
-                    !(DockerSocketRelay.bindComponents($0).map { DockerSocketRelay.isDockerSocketPath($0.target) } ?? false)
-                }
-            let hostMounts =
-                dockerSockRelay == nil
-                ? body.HostConfig?.Mounts
-                : body.HostConfig?.Mounts?.filter {
-                    !($0.MountType.lowercased() == "bind" && DockerSocketRelay.isDockerSocketPath($0.Target))
-                }
+            let (dockerSockRelay, hostBinds, hostMounts) = DockerSocketRelay.extract(
+                binds: body.HostConfig?.Binds, mounts: body.HostConfig?.Mounts, controlSocketPath: controlSocketPath
+            )
             if let dockerSockRelay {
                 req.logger.info("[docker-sock] relaying \(dockerSockRelay.guestPath) → socktainer's own API")
             }
@@ -188,9 +169,10 @@ extension ContainerCreateRoute {
             }
 
             // Fetch the image; on arm64 hosts fall back to amd64 (Rosetta) when no arm64
-            // variant is available. Two cases handled:
-            //   1. Fetch fails (image not cached, pull returns "does not support required platforms")
-            //   2. Fetch succeeds but image is cached as amd64 — config(for: arm64) returns nil
+            // variant is available. Cases handled (see RosettaFallback.shouldRetryAsAmd64):
+            //   1. Image not cached: the pull fails with "does not support required platforms"
+            //   2. Image cached as amd64: fetch's config(for: arm64) fails with "platform linux/arm64"
+            //   3. Fetch returns the cached image anyway: config(for: arm64) is checked below
             // containerConfiguration.rosetta is set below when requestedPlatform becomes amd64.
             var img: ClientImage
             do {
@@ -200,20 +182,13 @@ extension ContainerCreateRoute {
                     scheme: await RegistryScheme.scheme(forReference: imageReference),
                     containerSystemConfig: systemConfig
                 )
-                // Case 2: image exists locally but may have been pulled as amd64
                 if requestedPlatform.architecture == "arm64",
                     (try? await img.config(for: requestedPlatform)) == nil
                 {
-                    throw ContainerizationError(.notFound, message: "no arm64 content")
+                    throw ContainerizationError(.unsupported, message: "platform \(requestedPlatform.description)")
                 }
-            } catch let fetchError
-                where requestedPlatform.architecture == "arm64"
-                && {
-                    let msg = String(describing: fetchError)
-                    return msg.contains("does not support required platforms") || msg.contains("no arm64 content")
-                }()
-            {
-                let amd64 = Platform(arch: "amd64", os: requestedPlatform.os, variant: nil)
+            } catch let fetchError where RosettaFallback.shouldRetryAsAmd64(fetchError, requested: requestedPlatform) {
+                let amd64 = RosettaFallback.amd64(like: requestedPlatform)
                 req.logger.info("\(body.Image) has no arm64 variant — falling back to amd64 (Rosetta)")
                 img = try await ClientImage.fetch(
                     reference: imageReference,
@@ -281,17 +256,18 @@ extension ContainerCreateRoute {
             // under concurrent startup load the sidecar can drop responses causing auth/realtime/
             // storage to time out on DNS. Only @hostname:port and host=hostname DSN positions are
             // rewritten; IPs are a point-in-time snapshot so DNS remains the runtime path.
-            // host-mode containers are excluded (they already get loopback DNS for fast-fail).
+            // Opt-in via the `socktainer.rewrite-peer-hostnames=true` label, like the loopback
+            // rewrite: the DNS table spans every network, and URL-form values are often meant
+            // for clients, not peers (#479). host-mode containers are excluded (they already
+            // get loopback DNS for fast-fail).
             if !isHostMode, namedNet != nil,
                 let dnsServer = req.application.storage[SocktainerDNSServerKey.self]
             {
-                let peers = dnsServer.listEntries()
-                if !peers.isEmpty {
-                    let hostRewrote = ContainerCreateRoute.rewritePeerHostnames(finalEnv, peers: peers)
-                    if hostRewrote != finalEnv {
-                        req.logger.info("[network] rewrote peer hostnames→IPs in env vars")
-                        finalEnv = hostRewrote
-                    }
+                let hostRewrote = ContainerCreateRoute.peerRewrittenEnv(
+                    finalEnv, labels: body.Labels, peers: dnsServer.listEntries())
+                if hostRewrote != finalEnv {
+                    req.logger.info("[network] rewrote peer hostnames→IPs in env vars")
+                    finalEnv = hostRewrote
                 }
             }
 
@@ -312,7 +288,7 @@ extension ContainerCreateRoute {
 
             let commandLine: (executable: String, arguments: [String])
             do {
-                commandLine = try ContainerCreateRoute.resolveCommandLine(
+                commandLine = try ContainerCreateRoute.resolveExecutable(
                     requestEntrypoint: body.Entrypoint,
                     requestCmd: body.Cmd,
                     imageEntrypoint: imageConfig?.entrypoint,
@@ -332,6 +308,11 @@ extension ContainerCreateRoute {
             // Containers are always created in detached mode and can be attached to later
             // TODO: Store attach flags (AttachStdin, AttachStdout, AttachStderr) in container metadata
             // for use when container is started via /start endpoint
+            let groupAdd = ContainerCreateRoute.resolveGroupAdd(body.HostConfig?.GroupAdd)
+            if !groupAdd.unresolved.isEmpty {
+                req.logger.warning(
+                    "HostConfig.GroupAdd: group names are not supported, ignoring \(groupAdd.unresolved.joined(separator: ", ")) — use numeric GIDs")
+            }
             let processConfig = ProcessConfiguration(
                 executable: commandLine.executable,
                 arguments: commandLine.arguments,
@@ -339,6 +320,7 @@ extension ContainerCreateRoute {
                 workingDirectory: finalWorkingDirectory,
                 terminal: body.Tty ?? false,
                 user: finalUser,
+                supplementalGroups: groupAdd.gids,
             )
 
             var containerConfiguration = ContainerConfiguration(id: id, image: img.description, process: processConfig)
@@ -348,18 +330,55 @@ extension ContainerCreateRoute {
             containerConfiguration.capAdd = normalizedCapabilities.capAdd
             containerConfiguration.capDrop = normalizedCapabilities.capDrop
             containerConfiguration.readOnly = body.HostConfig?.ReadonlyRootfs ?? false
+            (containerConfiguration.maskedPaths, containerConfiguration.readonlyPaths) =
+                ContainerCreateRoute.requestedPathOverrides(hostConfig: body.HostConfig)
             containerConfiguration.useInit = body.HostConfig?.Init ?? false
             containerConfiguration.sysctls = body.HostConfig?.Sysctls ?? [:]
 
-            // Enable Rosetta when running amd64 images if on arm64 host
-            if Platform.current.architecture == "arm64" && requestedPlatform.architecture == "amd64" {
-                containerConfiguration.rosetta = true
+            containerConfiguration.rosetta = RosettaSupport.enabled(
+                hostArchitecture: Platform.current.architecture,
+                containerArchitecture: requestedPlatform.architecture,
+                availability: RosettaSupport.hostAvailability
+            )
+            containerConfiguration.maskedPaths = RosettaSupport.maskedPaths(
+                containerConfiguration.maskedPaths,
+                rosetta: containerConfiguration.rosetta,
+                containerArchitecture: requestedPlatform.architecture
+            )
+            req.logger.debug(
+                "Rosetta \(containerConfiguration.rosetta ? "enabled" : "disabled") for \(id) (\(requestedPlatform.architecture)); masked paths: \(containerConfiguration.maskedPaths.map { $0.joined(separator: ",") } ?? "runtime default")"
+            )
+
+            // Apple Container requires attachment hostnames to be unique across all containers, and
+            // sets the guest hostname to the part before the first dot. A requested hostname gets a
+            // unique suffix, so Compose can create a replacement while the old container still exists.
+            let hostname: String
+            if let requested = body.Hostname, !requested.isEmpty {
+                hostname = ContainerNameUtility.uniqueAttachmentHostname(requested: requested)
+            } else {
+                hostname = ContainerNameUtility.sanitize("\(id)-\(UUID().uuidString.lowercased())")
             }
 
-            // Handle hostname from request - ensure uniqueness to avoid collision,
-            // capped at 64 chars (Linux/VZ hostname limit; longer values fail start with EINVAL)
-            let hostname = ContainerNameUtility.sanitize(
-                (body.Hostname?.isEmpty == false) ? body.Hostname! : "\(id)-\(UUID().uuidString.lowercased())")
+            let dnsMode = req.application.dnsMode
+            let dnsDomain = systemConfig.dns.domain
+            let dropsSharedNames =
+                dnsMode == .appleDNS
+                && ContainerCreateRoute.dropsSharedComposeNames(labels: body.Labels ?? [:])
+            // Alias warnings, returned with the create response.
+            var createWarnings: [String] = []
+
+            let attachmentOptions: (String, [String]) -> AttachmentOptions = { networkName, aliases in
+                ContainerCreateRoute.attachmentOptions(
+                    dnsMode: dnsMode, dnsDomain: dnsDomain, id: id, hostname: hostname,
+                    requestedHostname: body.Hostname.flatMap { $0.isEmpty ? nil : $0 },
+                    network: networkName, aliases: aliases,
+                    labels: body.Labels ?? [:],
+                    warn: { message in
+                        createWarnings.append(message)
+                        req.logger.warning("\(message)")
+                    }
+                )
+            }
 
             // Handle networking configuration from request
             if let networkingConfig = body.NetworkingConfig,
@@ -367,8 +386,8 @@ extension ContainerCreateRoute {
                 !endpointsConfig.isEmpty
             {
                 // Use networking config from request if provided
-                containerConfiguration.networks = endpointsConfig.map { (networkName, _) in
-                    let options = AttachmentOptions(hostname: hostname)
+                containerConfiguration.networks = endpointsConfig.map { (networkName, settings) in
+                    let options = attachmentOptions(networkName, settings.Aliases ?? [])
                     return AttachmentConfiguration(network: networkName, options: options)
                 }
             } else if let networkingConfig = body.NetworkingConfig,
@@ -376,8 +395,8 @@ extension ContainerCreateRoute {
                 !networks.isEmpty
             {
                 // Fallback to Networks field for backward compatibility
-                containerConfiguration.networks = networks.map { (networkName, _) in
-                    let options = AttachmentOptions(hostname: hostname)
+                containerConfiguration.networks = networks.map { (networkName, settings) in
+                    let options = attachmentOptions(networkName, settings.Aliases ?? [])
                     return AttachmentConfiguration(network: networkName, options: options)
                 }
             } else if let hostConfig = body.HostConfig,
@@ -404,11 +423,18 @@ extension ContainerCreateRoute {
                     resolvedMode = networkMode
                 }
                 containerConfiguration.networks = [
-                    AttachmentConfiguration(network: resolvedMode, options: AttachmentOptions(hostname: hostname))
+                    AttachmentConfiguration(network: resolvedMode, options: attachmentOptions(resolvedMode, []))
                 ]
             } else {
                 // Fall back to default network if no networking config provided
-                containerConfiguration.networks = [AttachmentConfiguration(network: "default", options: AttachmentOptions(hostname: hostname))]
+                containerConfiguration.networks = [AttachmentConfiguration(network: "default", options: attachmentOptions("default", []))]
+            }
+            if dropsSharedNames,
+                containerConfiguration.networks.contains(where: { !NetworkAliasDNS.isReservedNetwork($0.network) })
+            {
+                req.logger.warning(
+                    "apple-dns mode: compose replica \(id) keeps no shared aliases — they stay with the primary replica"
+                )
             }
 
             containerConfiguration.publishedPorts = publishedPorts
@@ -480,13 +506,22 @@ extension ContainerCreateRoute {
             if !dnsNames.isEmpty {
                 containerLabels[ContainerAliasCleanup.dnsNamesLabel] = dnsNames.joined(separator: ",")
             }
+            // The same aliases keyed by network, so start registers each only where it was given (#579).
+            if let networkNames = NetworkScopedDNSNames.labelValue(endpointsConfig: body.NetworkingConfig?.EndpointsConfig) {
+                containerLabels[NetworkScopedDNSNames.label] = networkNames
+            }
 
             // Ensure a DNS forwarder container for any named (non-default) network.
             // This covers both Docker Compose (EndpointsConfig.Aliases) and plain
             // `docker run --network <name>` (HostConfig.NetworkMode) — both need
             // DNS forwarder configured as the container's nameserver so container names
             // resolve inside the VM via SocktainerDNSServer.
-            let endpointsKeys = body.NetworkingConfig?.EndpointsConfig.map { Array($0.keys) } ?? []
+            // Prefer the network that carries the Compose service name, so the sidecar sits on
+            // the project's own network rather than one shared with other projects (#579).
+            let endpointsKeys = NetworkScopedDNSNames.sidecarCandidates(
+                endpointsConfig: body.NetworkingConfig?.EndpointsConfig,
+                serviceName: body.Labels?["com.docker.compose.service"]
+            )
             let firstNamedNetwork = ContainerCreateRoute.firstNamedNetwork(
                 endpointsConfigKeys: endpointsKeys,
                 networkMode: body.HostConfig?.NetworkMode
@@ -504,11 +539,26 @@ extension ContainerCreateRoute {
                     searchDomains: existing?.searchDomains ?? [],
                     options: existing?.options ?? []
                 )
-            } else if let firstNetwork = firstNamedNetwork,
+            } else if dnsMode == .appleDNS {
+                let aliasSearchNetworks = ContainerCreateRoute.aliasSearchNetworks(containerConfiguration.networks)
+                let existing = containerConfiguration.dns
+                if let dnsConfiguration = ContainerCreateRoute.networkAliasDNS(
+                    existing: existing, networks: aliasSearchNetworks, dnsDomain: dnsDomain
+                ) {
+                    containerConfiguration.dns = dnsConfiguration
+                }
+            } else if let sidecarNetwork = ContainerCreateRoute.dnsSidecarNetwork(
+                explicitNameservers: nameservers,
+                firstNamedNetwork: firstNamedNetwork,
+                primaryNetwork: containerConfiguration.networks.first?.network,
+                hasConfiguredUpstream: req.application.storage[SocktainerDNSServerKey.self]?.hasConfiguredUpstream ?? false
+            ),
                 let dnsManager = req.application.storage[NetworkDNSManagerKey.self]
             {
+                // Recorded so a later start ensures this same network's sidecar.
+                containerLabels[NetworkScopedDNSNames.sidecarNetworkLabel] = sidecarNetwork
                 do {
-                    let dnsIP = try await dnsManager.ensureDNSContainer(networkId: firstNetwork)
+                    let dnsIP = try await dnsManager.ensureDNSContainer(networkId: sidecarNetwork)
                     let existing = containerConfiguration.dns
                     containerConfiguration.dns = ContainerConfiguration.DNSConfiguration(
                         nameservers: [dnsIP],
@@ -517,7 +567,7 @@ extension ContainerCreateRoute {
                         options: existing?.options ?? []
                     )
                 } catch {
-                    req.logger.warning("Could not start DNS container for \(firstNetwork): \(error)")
+                    req.logger.warning("Could not start DNS container for \(sidecarNetwork): \(error)")
                 }
             }
             var labelsWithTimestamp = containerLabels
@@ -531,56 +581,48 @@ extension ContainerCreateRoute {
             // The ext4 named volumes of this container: VolumeImageWrites decides, around the
             // native create, which of their images the host may write.
             var volumeWrites: [VolumeImageWrites.Volume] = []
-            var createWarnings: [String] = []
 
             // Docker creates missing bind-mount source directories on the host automatically.
             // Parser.mounts() validates that the source path exists and throws if not, so we
-            // must create missing directories BEFORE parsing, not after.
-            // Socket files (.sock) are skipped: Apple Container uses virtiofs which shares
-            // directories, not individual files or Unix domain sockets. Mounting a socket
-            // would cause "operation not supported" at bootstrap time. Compared
-            // case-insensitively: macOS's default APFS volume is case-insensitive.
-            let isSocketPath: (String) -> Bool = {
-                let lowercased = $0.lowercased()
-                return lowercased.hasSuffix(".sock") || lowercased.hasSuffix(".socket")
+            // must create missing directories BEFORE parsing, not after. Sources are
+            // classified by bindSource(for:): an existing socket is relayed by Apple Container
+            // and passes through, a missing socket path is skipped rather than created.
+            let bindSourceSkipped: (String) -> Void = { source in
+                req.logger.warning("bind mount '\(source)' looks like a Unix socket but no socket exists there — skipped")
             }
-            if let binds = hostBinds {
-                for bind in binds {
-                    let parts = bind.split(separator: ":").map(String.init)
-                    if let source = parts.first, source.hasPrefix("/"), !isSocketPath(source) {
+
+            // Process bind mounts from HostConfig.Binds
+            var filteredBinds: [String] = []
+            var socketBinds: [VolumeOrFilesystem] = []
+            for bind in hostBinds ?? [] {
+                let source = bind.split(separator: ":", omittingEmptySubsequences: false).first.map(String.init) ?? ""
+                switch ContainerCreateRoute.bindSource(for: source) {
+                case .socket(let resolvedPath):
+                    socketBinds.append(try ContainerCreateRoute.socketBind(bind, resolvedSource: resolvedPath))
+                case .missingSocket:
+                    bindSourceSkipped(source)
+                case .other:
+                    if source.hasPrefix("/") {
                         try? FileManager.default.createDirectory(
                             atPath: source, withIntermediateDirectories: true)
                     }
+                    filteredBinds.append(bind)
                 }
-            }
-            if let mounts = hostMounts {
-                for mount in mounts where mount.MountType.lowercased() == "bind" && !mount.Source.isEmpty && !isSocketPath(mount.Source) {
-                    try? FileManager.default.createDirectory(
-                        atPath: mount.Source, withIntermediateDirectories: true)
-                }
-            }
-
-            // Process bind mounts from HostConfig.Binds — filter out socket files which
-            // cannot be shared via virtiofs (Apple Container is VM-based).
-            let filteredBinds = (hostBinds ?? []).filter { bind in
-                let source = bind.split(separator: ":").first.map(String.init) ?? ""
-                if isSocketPath(source) {
-                    req.logger.warning("bind mount '\(source)' is a Unix socket — skipped (not supported in Apple Container VMs)")
-                    return false
-                }
-                return true
             }
             var volumesOrFs: [VolumeOrFilesystem] = []
             if !filteredBinds.isEmpty {
                 volumesOrFs = try Parser.volumes(filteredBinds)
             }
+            volumesOrFs.append(contentsOf: socketBinds)
 
             // Process mounts from HostConfig.Mounts
             var mountsOrFs: [VolumeOrFilesystem] = []
             if let mounts = hostMounts, !mounts.isEmpty {
                 // Separate volume mounts from other mount types
                 let volumeMounts = mounts.filter { $0.MountType.lowercased() == "volume" }
-                let otherMounts = mounts.filter { $0.MountType.lowercased() != "volume" && !isSocketPath($0.Source) }
+                let (otherMounts, socketMounts) = try ContainerCreateRoute.splitMounts(
+                    mounts.filter { $0.MountType.lowercased() != "volume" }, skipped: bindSourceSkipped)
+                mountsOrFs.append(contentsOf: socketMounts)
 
                 // Handle volume mounts using the volume format (source:destination)
                 // A volume mount without a source is anonymous (compose `- /data`).
@@ -636,6 +678,7 @@ extension ContainerCreateRoute {
                     mountsOrFs.append(contentsOf: otherMountsOrFs)
                 }
             }
+            mountsOrFs.append(contentsOf: try ContainerCreateRoute.tmpfsMounts(body.HostConfig?.Tmpfs ?? [:]))
 
             let declaredMounts: [VolumeOrFilesystem]
             do {
@@ -724,14 +767,23 @@ extension ContainerCreateRoute {
                 containerConfiguration.labels[ExtraHostsFile.label] = nil
 
                 containerConfiguration.mounts = resolvedMounts
+                // A container without the marker still works, so a failure here only warns.
+                do {
+                    if let marker = try DockerEnvFile.mount(existing: resolvedMounts, readOnlyRootfs: containerConfiguration.readOnly) {
+                        containerConfiguration.mounts.append(marker)
+                    }
+                } catch {
+                    req.logger.warning("could not create \(DockerEnvFile.guestPath) marker: \(error)")
+                }
                 // Always overwrite client-supplied metadata, including an empty list.
                 containerConfiguration.labels[ContainerAnonymousVolumes.label] =
                     try ContainerAnonymousVolumes.encode(createdAnonymousVolumes)
 
                 // Fall back to Apple Container's own `[container]` configuration when the
-                // request carries no explicit limits, so `container system property set
-                // container.cpus` / `container.memory` applies to containers created through
-                // the Docker API too. Without this they were always sized 4 CPUs / 1 GiB.
+                // request carries no explicit limits, so `[container] cpus` / `memory` from
+                // ~/.config/container/config.toml applies to containers created through the
+                // Docker API too (see ContainerResourceDefaults). Without this they were
+                // always sized 4 CPUs / 1 GiB.
                 //
                 // Only loaded when at least one limit is missing: the first load pings the
                 // daemon with a 10s timeout, and a create that specifies both limits would
@@ -763,7 +815,7 @@ extension ContainerCreateRoute {
                     // Recorded before the container exists: recording afterwards turns a
                     // creation that happened into a reported failure, and the retry then
                     // collides with the name.
-                    try await PreStartInjectionStore.shared.rememberCreateOptions(
+                    let claim = try await PreStartInjectionStore.shared.claimCreateOptions(
                         containerId: containerConfiguration.id, autoRemove: options.autoRemove)
                     let created = try await VolumeImageWrites.create(
                         volumes: volumeWrites,
@@ -781,10 +833,12 @@ extension ContainerCreateRoute {
                                 }
                                 try await containerClient.create(configuration: containerConfiguration, options: options, kernel: kernel)
                             } catch {
-                                try? await PreStartInjectionStore.shared.clear(containerId: containerConfiguration.id)
+                                await PreStartInjectionStore.shared.withdraw(claim)
                                 ExtraHostsFile.remove(labels: containerConfiguration.labels)
                                 throw error
                             }
+                            await PreStartInjectionStore.shared.confirm(claim)
+                            await ContainerExitCodeStore.shared.forget(id: containerConfiguration.id)
                             let container = try await containerClient.get(id: containerConfiguration.id)
                             req.logger.debug("Container created successfully with ID: \(container.id)")
                             return container
@@ -794,7 +848,7 @@ extension ContainerCreateRoute {
                         logger: req.logger
                     )
                     container = created.container
-                    createWarnings = created.warnings
+                    createWarnings += created.warnings
                 } catch {
                     if let conflict = await ContainerNameConflict.conflict(after: error, name: id, client: client) {
                         throw conflict
@@ -821,11 +875,103 @@ extension ContainerCreateRoute {
                 await broadcaster.broadcast(ContainerCreateRoute.makeCreateEvent(for: container))
             }
             // Docker Engine API: POST /containers/create returns 201 Created.
-            let createResponse = RESTContainerCreate(Id: hexId, Warnings: createWarnings)
+            var seenWarnings = Set<String>()
+            let createResponse = RESTContainerCreate(
+                Id: hexId,
+                Warnings: createWarnings.filter { seenWarnings.insert($0).inserted }
+            )
             let httpResponse = try await createResponse.encodeResponse(for: req)
             httpResponse.status = .created
             return httpResponse
         }
+    }
+
+    /// Network whose DNS forwarder sidecar becomes the container's nameserver, or `nil` to keep
+    /// the nameservers from the request.
+    ///
+    /// Without a configured upstream (`--dns-upstream` / `SOCKTAINER_DNS_UPSTREAM`) only named
+    /// networks get a sidecar, as before. With one, a container on the `default` network also gets
+    /// one so it resolves outside names through the embedded server, and an explicit
+    /// `HostConfig.Dns` (e.g. Compose `dns:`) is left alone.
+    static func dnsSidecarNetwork(
+        explicitNameservers: [String],
+        firstNamedNetwork: String?,
+        primaryNetwork: String?,
+        hasConfiguredUpstream: Bool
+    ) -> String? {
+        guard hasConfiguredUpstream else { return firstNamedNetwork }
+        guard explicitNameservers.isEmpty else { return nil }
+        if let named = firstNamedNetwork { return named }
+        return primaryNetwork == "default" ? "default" : nil
+    }
+
+    /// True for a Compose replica that must not claim the service's shared names in
+    /// `apple-dns` mode: apple/container requires names to be globally unique. Marks
+    /// `container-number` present but not `1`, or absent (one-offs, hook runners);
+    /// both identity labels are required — `docker run` is unaffected.
+    static func dropsSharedComposeNames(labels: [String: String]) -> Bool {
+        guard let project = labels["com.docker.compose.project"], !project.isEmpty,
+            let service = labels["com.docker.compose.service"], !service.isEmpty
+        else { return false }
+        return labels["com.docker.compose.container-number"] != "1"
+    }
+
+    /// Per-attachment options for one network: in `apple-dns` mode a non-reserved network
+    /// gets the FQDN of the requested hostname — the container name when none was
+    /// requested — plus the qualified aliases (none for a non-primary Compose replica,
+    /// see `dropsSharedComposeNames`); else the plain hostname and no aliases.
+    static func attachmentOptions(
+        dnsMode: DNSMode,
+        dnsDomain: String?,
+        id: String,
+        hostname: String,
+        requestedHostname: String?,
+        network: String,
+        aliases: [String],
+        labels: [String: String] = [:],
+        warn: (String) -> Void = { _ in }
+    ) -> AttachmentOptions {
+        guard dnsMode == .appleDNS, let dnsDomain,
+            !NetworkAliasDNS.isReservedNetwork(network)
+        else {
+            return AttachmentOptions(hostname: hostname)
+        }
+        guard !dropsSharedComposeNames(labels: labels) else {
+            return AttachmentOptions(
+                hostname: NetworkAliasDNS.qualify(id, network: network, dnsDomain: dnsDomain))
+        }
+        let base = ContainerNameUtility.sanitize(requestedHostname ?? id)
+        let attachmentHostname = NetworkAliasDNS.qualify(base, network: network, dnsDomain: dnsDomain)
+        // Container id/name stays reachable as an alias.
+        let qualified = NetworkAliasDNS.qualifiedAliases(
+            [id] + aliases, network: network, dnsDomain: dnsDomain, hostname: attachmentHostname,
+            warn: warn
+        )
+        return AttachmentOptions(hostname: attachmentHostname, aliases: qualified)
+    }
+
+    /// Named (non-reserved) networks for the injected search list, sorted so the
+    /// order is deterministic regardless of attachment order.
+    static func aliasSearchNetworks(_ attachments: [AttachmentConfiguration]) -> [String] {
+        attachments.map(\.network).filter { !NetworkAliasDNS.isReservedNetwork($0) }.sorted()
+    }
+
+    /// The resolv.conf for an `apple-dns` container on a named network: the zone search
+    /// domains are added, and the nameserver is left to apple, which substitutes the vmnet
+    /// gateway — the one that reaches apple's DNS through the host resolver.
+    static func networkAliasDNS(
+        existing: ContainerConfiguration.DNSConfiguration?,
+        networks: [String],
+        dnsDomain: String?
+    ) -> ContainerConfiguration.DNSConfiguration? {
+        guard let existing, let dnsDomain, !networks.isEmpty else { return nil }
+        let userOptions = existing.options.filter { !$0.lowercased().hasPrefix("ndots:") }
+        return ContainerConfiguration.DNSConfiguration(
+            nameservers: [],
+            domain: existing.domain,
+            searchDomains: NetworkAliasDNS.searchDomains(existing.searchDomains, networks: networks, dnsDomain: dnsDomain),
+            options: userOptions + [NetworkAliasDNS.ndots(from: existing.options)]
+        )
     }
 
     /// Returns the network name that should receive a DNS forwarder sidecar, or `nil` if the
@@ -864,42 +1010,19 @@ extension ContainerCreateRoute {
         return error
     }
 
-    /// Docker's entrypoint and command merge: a request `Entrypoint` (even an empty one)
-    /// replaces the image's and drops the image's `Cmd`; a request `Cmd` replaces the image's
-    /// unless it is empty. Throws 400 when the merged command line has no executable.
-    static func resolveCommandLine(
+    static func resolveExecutable(
         requestEntrypoint: [String]?,
         requestCmd: [String]?,
         imageEntrypoint: [String]?,
         imageCmd: [String]?
     ) throws -> (executable: String, arguments: [String]) {
-        var commandLine: [String] = []
-
-        let entrypoint: [String]
-        if let requestEntrypoint {
-            entrypoint = requestEntrypoint
-        } else if let imageEntrypoint {
-            entrypoint = imageEntrypoint
-        } else {
-            entrypoint = []
-        }
-
-        let command: [String]
-        if let requestCmd {
-            command = requestCmd.isEmpty ? (imageCmd ?? []) : requestCmd
-        } else if requestEntrypoint != nil {
-            command = []
-        } else {
-            command = imageCmd ?? []
-        }
-
-        commandLine.append(contentsOf: entrypoint)
-        commandLine.append(contentsOf: command)
-
-        guard let executable = commandLine.first, !executable.isEmpty else {
+        let arguments = resolveCommandLine(
+            requestEntrypoint: requestEntrypoint, requestCmd: requestCmd,
+            imageEntrypoint: imageEntrypoint, imageCmd: imageCmd)
+        guard let executable = arguments.first, !executable.isEmpty else {
             throw Abort(.badRequest, reason: "No executable specified for container. Image must specify ENTRYPOINT or CMD, or request must provide Entrypoint or Cmd.")
         }
-        return (executable, commandLine.dropFirst().map { String($0) })
+        return (executable, Array(arguments.dropFirst()))
     }
 
     /// The request's `WorkingDir` when it is not empty, else the image's, else `/`.
@@ -920,6 +1043,51 @@ extension ContainerCreateRoute {
         return .id(uid: 0, gid: 0)
     }
 
+    /// Merges the request's Entrypoint and Cmd with the image's, like moby's `merge`
+    /// (daemon/commit.go) and the `[""]` reset in daemon/create.go:
+    /// - an omitted Cmd inherits the image Cmd only when Entrypoint is omitted;
+    ///   an empty Cmd inherits it when Entrypoint is omitted or empty;
+    /// - the image Entrypoint is used only when the request's Entrypoint is nil;
+    ///   an explicit `[]` keeps it empty;
+    /// - `Entrypoint: [""]` (`docker run --entrypoint ""`) counts as set while merging,
+    ///   then clears the entrypoint.
+    static func resolveCommandLine(
+        requestEntrypoint: [String]?,
+        requestCmd: [String]?,
+        imageEntrypoint: [String]?,
+        imageCmd: [String]?
+    ) -> [String] {
+        var entrypoint = requestEntrypoint ?? imageEntrypoint ?? []
+        var cmd = requestCmd ?? []
+        if cmd.isEmpty && (requestEntrypoint == nil || (requestEntrypoint == [] && requestCmd != nil)) {
+            cmd = imageCmd ?? []
+        }
+        if entrypoint == [""] {
+            entrypoint = []
+        }
+        return entrypoint + cmd
+    }
+
+    /// Splits `HostConfig.GroupAdd` into numeric GIDs, passed to the runtime as supplementary
+    /// groups, and group names, which would need the image's `/etc/group` to resolve and are
+    /// reported back so the caller can warn instead of silently dropping them. Exec and
+    /// healthcheck processes copy the init process configuration, so they inherit the groups.
+    static func resolveGroupAdd(_ groupAdd: [String]?) -> (gids: [UInt32], unresolved: [String]) {
+        var gids: [UInt32] = []
+        var seen: Set<UInt32> = []
+        var unresolved: [String] = []
+        for entry in groupAdd ?? [] {
+            let trimmed = entry.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            if let gid = UInt32(trimmed) {
+                if seen.insert(gid).inserted { gids.append(gid) }
+            } else {
+                unresolved.append(trimmed)
+            }
+        }
+        return (gids, unresolved)
+    }
+
     /// Mirrors moby's ShmSize handling: a positive request is used verbatim; 0 or omitted
     /// falls back to Docker's DefaultShmSize (64 MiB). Negative is rejected earlier with 400.
     static let defaultShmSize: UInt64 = 64 * 1024 * 1024
@@ -934,6 +1102,19 @@ extension ContainerCreateRoute {
 
     static func shouldRewriteLoopback(labels: [String: String]?) -> Bool {
         labels?[rewriteLoopbackLabel] == "true"
+    }
+
+    /// Container label that opts in to `rewritePeerHostnames` on named networks.
+    static let rewritePeerHostnamesLabel = "socktainer.rewrite-peer-hostnames"
+
+    static func shouldRewritePeerHostnames(labels: [String: String]?) -> Bool {
+        labels?[rewritePeerHostnamesLabel] == "true"
+    }
+
+    /// `envVars` with peer hostnames rewritten when `labels` opt in, else unchanged.
+    static func peerRewrittenEnv(_ envVars: [String], labels: [String: String]?, peers: [String: String]) -> [String] {
+        guard shouldRewritePeerHostnames(labels: labels), !peers.isEmpty else { return envVars }
+        return rewritePeerHostnames(envVars, peers: peers)
     }
 
     /// Rewrite `127.0.0.1:PORT` → `gatewayIP:PORT` in URL-form env vars (`@` or `://` prefix).
@@ -1006,6 +1187,18 @@ extension ContainerCreateRoute {
         )
     }
 
+    /// `HostConfig.MaskedPaths` and `ReadonlyPaths` for Apple Container, which shares
+    /// Docker's contract: nil keeps the runtime defaults, `[]` clears them, a list
+    /// replaces them. `--security-opt systempaths=unconfined` sends both as `[]`.
+    ///
+    /// `Privileged` clears both, as moby does (daemon/oci_linux.go at v28.5.2), so a privileged
+    /// container can write `/proc/sys` — Dagger's engine fails to start otherwise, on
+    /// `/proc/sys/net/ipv4/ip_forward`. An explicit list still wins, since moby applies it afterwards.
+    static func requestedPathOverrides(hostConfig: HostConfig?) -> (masked: [String]?, readonly: [String]?) {
+        let unset: [String]? = hostConfig?.Privileged == true ? [] : nil
+        return (hostConfig?.MaskedPaths ?? unset, hostConfig?.ReadonlyPaths ?? unset)
+    }
+
     /// Docker's `--privileged` has no direct Apple Containerization equivalent; granting
     /// every capability (the same "ALL" grant `ClientBuilderService` already uses for its
     /// own builder container) is what actually unblocks the rbind mounts buildx's
@@ -1034,6 +1227,92 @@ extension ContainerCreateRoute {
         return ParsedVolume(
             name: VolumeStorage.generateAnonymousVolumeName(), destination: mount.Target,
             options: options, isAnonymous: true)
+    }
+
+    enum BindSource: Equatable {
+        /// An existing Unix socket, which Apple Container relays into the guest over vsock.
+        /// Carries the path with symlinks resolved: a symlink as the source hangs container start.
+        case socket(resolvedPath: String)
+        /// Named like a socket but not one: skipped, and never auto-created as a directory.
+        case missingSocket
+        case other
+    }
+
+    /// Classifies a bind-mount host source by file type, falling back to the name
+    /// (case-insensitively, as macOS's default APFS volume is) only when nothing exists there.
+    static func bindSource(for source: String) -> BindSource {
+        var status = stat()
+        if source.hasPrefix("/"), stat(source, &status) == 0, (status.st_mode & S_IFMT) == S_IFSOCK,
+            let resolved = realpath(source, nil)
+        {
+            defer { free(resolved) }
+            return .socket(resolvedPath: String(cString: resolved))
+        }
+        let lowercased = source.lowercased()
+        if (lowercased.hasSuffix(".sock") || lowercased.hasSuffix(".socket")) && !FileManager.default.fileExists(atPath: source) {
+            return .missingSocket
+        }
+        return .other
+    }
+
+    /// Converts `HostConfig.Tmpfs`, which maps each container path to Docker's tmpfs
+    /// options (`size=64m,mode=1777`), the form Compose's `tmpfs:` key sends.
+    static func tmpfsMounts(_ tmpfs: [String: String]) throws -> [VolumeOrFilesystem] {
+        let specs = tmpfs.keys.sorted().map { path in
+            let options = tmpfs[path] ?? ""
+            return options.isEmpty ? path : "\(path):\(options)"
+        }
+        do {
+            return try Parser.tmpfsMounts(specs).map { .filesystem($0) }
+        } catch {
+            throw Abort(.badRequest, reason: "Invalid tmpfs mount: \(error)")
+        }
+    }
+
+    /// Splits non-volume `HostConfig.Mounts` into socket binds, already converted, and the
+    /// rest, for `Parser.mounts`, which rejects a bind source that isn't a directory.
+    /// Creates missing bind source directories, as Docker does.
+    static func splitMounts(
+        _ mounts: [Mount], skipped: (String) -> Void
+    ) throws -> (other: [Mount], sockets: [VolumeOrFilesystem]) {
+        var other: [Mount] = []
+        var sockets: [VolumeOrFilesystem] = []
+        for mount in mounts {
+            guard mount.MountType.lowercased() == "bind", !mount.Source.isEmpty else {
+                other.append(mount)
+                continue
+            }
+            switch bindSource(for: mount.Source) {
+            case .socket(let resolvedPath):
+                sockets.append(
+                    try socketBindMount(source: resolvedPath, target: mount.Target, options: mount.ReadOnly == true ? ["ro"] : []))
+            case .missingSocket:
+                skipped(mount.Source)
+            case .other:
+                if mount.Source.hasPrefix("/") {
+                    try? FileManager.default.createDirectory(atPath: mount.Source, withIntermediateDirectories: true)
+                }
+                other.append(mount)
+            }
+        }
+        return (other, sockets)
+    }
+
+    /// Converts a `HostConfig.Binds` entry whose source is a socket. The resolved path is
+    /// used as given, since rejoining it into the bind string would split a `:` in it.
+    static func socketBind(_ bind: String, resolvedSource: String) throws -> VolumeOrFilesystem {
+        guard case .filesystem(let parsed) = try Parser.volumes([bind]).first else {
+            throw Abort(.badRequest, reason: "Invalid bind mount for socket: \(bind)")
+        }
+        return try socketBindMount(source: resolvedSource, target: parsed.destination, options: parsed.options)
+    }
+
+    /// Built from fields rather than a `source:target` string, which a `:` in either would break.
+    static func socketBindMount(source: String, target: String, options: [String]) throws -> VolumeOrFilesystem {
+        guard !target.isEmpty else {
+            throw Abort(.badRequest, reason: "Invalid bind mount for socket \(source): no target")
+        }
+        return .filesystem(.virtiofs(source: source, destination: target, options: options))
     }
 
     static func validateCpuLimits(hostConfig: HostConfig?) -> String? {

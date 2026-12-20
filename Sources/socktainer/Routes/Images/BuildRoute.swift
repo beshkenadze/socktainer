@@ -239,11 +239,63 @@ extension BuildRoute {
     /// docker-py's `images.build()` takes the image ID from `Successfully built <id>`
     /// (or a `sha256:<id>` stream) and the Docker CLI from `aux.ID`; without a hex ID
     /// docker-py raises `BuildError` even though the build succeeded (#414).
-    static func completionEvents(imageID: String?, tag: String?) -> [[String: Any]] {
+    ///
+    /// A quiet build (`q`) closes with nothing but the full image ID, as moby does: the
+    /// Docker CLI prints the stream as it comes, so `docker build -q` outputs just the ID.
+    static func completionEvents(imageID: String?, tag: String?, quiet: Bool = false) -> [[String: Any]] {
+        if quiet {
+            return imageID.map { [["stream": "\($0)\n"]] } ?? []
+        }
         let tagged: [[String: Any]] = tag.map { [["stream": "Successfully tagged \($0)\n"]] } ?? []
         guard let imageID else { return tagged }
         let shortID = String(imageID.dropFirst("sha256:".count).prefix(12))
         return [["aux": ["ID": imageID]], ["stream": "Successfully built \(shortID)\n"]] + tagged
+    }
+
+    /// The builder's configuration for a build. It is never quiet, whatever the request's
+    /// `q`: in quiet mode apple/container's `BuildStdio` drops the builder's output without
+    /// answering it, and the builder waits for that answer, so any build that produces
+    /// output (a `RUN` step) hangs (apple/container#2387). The builder's output goes to the
+    /// daemon's stderr either way (no terminal), never to the client.
+    static func buildConfig(
+        buildID: String,
+        buildArgs: [String],
+        contextDir: String,
+        dockerfile: Data,
+        labels: [String],
+        noCache: Bool,
+        platforms: [Platform],
+        tag: String,
+        target: String,
+        exports: [Builder.BuildExport],
+        pull: Bool,
+        systemConfig: ContainerSystemConfig
+    ) -> ContainerBuild.Builder.BuildConfig {
+        ContainerBuild.Builder.BuildConfig(
+            buildID: buildID,
+            contentStore: RemoteContentStoreClient(),
+            buildArgs: buildArgs,
+            // TODO: Implement secrets once integration with buildkit materializes
+            secrets: [:],
+            // Same as secrets: the Docker API's SSH forwarding for builds is not
+            // wired through yet, so nothing is offered to the builder.
+            ssh: "",
+            contextDir: contextDir,
+            dockerfile: dockerfile,
+            dockerignore: nil,
+            labels: labels,
+            noCache: noCache,
+            platforms: platforms,
+            terminal: nil,  // No terminal for API
+            tags: [tag],
+            target: target,
+            quiet: false,
+            exports: exports,
+            cacheIn: [],
+            cacheOut: [],
+            pull: pull,
+            containerSystemConfig: systemConfig
+        )
     }
 
     static func errorMessage(for error: Error) -> String {
@@ -255,6 +307,50 @@ extension BuildRoute {
         }
         return "\(error)"
     }
+
+    /// The build's target platform: the `platform` query value, or the host's Linux platform when it is empty.
+    /// A value that does not parse is the client's error, so it is a 400, matching moby.
+    static func requestedPlatform(_ platform: String) throws -> Platform {
+        guard !platform.isEmpty else {
+            return try Platform(from: "linux/\(Arch.hostArchitecture().rawValue)")
+        }
+        do {
+            return try platformOrThrow(expandingLoneComponent(platform))
+        } catch let abort as Abort {
+            throw abort
+        } catch {
+            throw Abort(.badRequest, reason: "invalid platform \"\(platform)\": \(errorMessage(for: error))")
+        }
+    }
+
+    /// moby parses the build platform with containerd's `platforms.Parse`, which accepts a lone OS or architecture and
+    /// fills in the other half from the daemon: `amd64` is `linux/amd64`, `linux` is Linux on the host architecture.
+    /// `Platform(from:)` needs both halves, so expand a lone component first; anything else is left for it to reject.
+    static func expandingLoneComponent(_ platform: String) -> String {
+        let value = platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !value.contains("/"), !value.hasPrefix("{") else { return platform }
+        if loneOperatingSystems.contains(value) {
+            return "\(value)/\(Arch.hostArchitecture().rawValue)"
+        }
+        // containerd's `normalizeArch` makes `armel` arm/v6, where `Platform(from:)` would make it arm/v7.
+        if value == "armel" {
+            return "linux/arm/v6"
+        }
+        if loneArchitectures.contains(value) {
+            return "linux/\(value)"
+        }
+        return platform
+    }
+
+    /// The operating systems `Platform(from:)` accepts.
+    private static let loneOperatingSystems: Set<String> = ["linux", "windows", "darwin"]
+
+    /// containerd's known architectures (`isKnownArch`) and the aliases its `normalizeArch` maps onto them.
+    private static let loneArchitectures: Set<String> = [
+        "386", "amd64", "amd64p32", "arm", "armbe", "arm64", "arm64be", "ppc64", "ppc64le", "loong64", "mips", "mipsle",
+        "mips64", "mips64le", "mips64p32", "mips64p32le", "ppc", "riscv", "riscv64", "s390", "s390x", "sparc", "sparc64",
+        "wasm", "i386", "x86_64", "x86-64", "aarch64", "armhf", "armel",
+    ]
 
     static func handler(client: ClientContainerProtocol, builderClient: ClientBuilderProtocol, systemConfig: ContainerSystemConfig) -> @Sendable (Request) async throws -> Response
     {
@@ -280,7 +376,7 @@ extension BuildRoute {
             let noCache = query.nocache!
             let pull = query.pull.map { ["1", "true", "yes", "on"].contains($0.lowercased()) } ?? false
             let target = query.target!
-            let platform = query.platform!
+            let platform = try BuildRoute.requestedPlatform(query.platform!)
             let memory = query.memory ?? 2_048_000_000  // 2GB default
 
             do {
@@ -386,7 +482,7 @@ extension BuildRoute {
         noCache: Bool,
         pull: Bool,
         target: String,
-        platform: String,
+        platform: Platform,
         memory: Int,
         quiet: Bool,
         builderClient: ClientBuilderProtocol,
@@ -397,6 +493,8 @@ extension BuildRoute {
 
         // Helper function to send Docker API compliant streaming messages
         @Sendable func sendStreamMessage(_ message: String) {
+            // A quiet build sends no progress, only the image ID at the end.
+            guard !quiet else { return }
             // Preserve the original message with its formatting
             sendEvent(["stream": message + "\n"])
         }
@@ -484,38 +582,19 @@ extension BuildRoute {
             return exp
         }
 
-        // Parse platforms
-        let platforms: Set<Platform> = {
-            guard platform.isEmpty else {
-                return [try! Platform(from: platform)]
-            }
-            return [try! Platform(from: "linux/\(Arch.hostArchitecture().rawValue)")]
-        }()
-
-        // Build configuration
-        let config = ContainerBuild.Builder.BuildConfig(
+        let config = buildConfig(
             buildID: buildID,
-            contentStore: RemoteContentStoreClient(),
             buildArgs: buildArgs,
-            // TODO: Implement secrets once integration with buildkit materializes
-            secrets: [:],
-            // Upstream enables agent forwarding only on the literal "default"; "" is its own no-op.
-            ssh: "",
             contextDir: contextDir,
             dockerfile: dockerfileData,
-            dockerignore: nil,
             labels: labels,
             noCache: noCache,
-            platforms: [Platform](platforms),
-            terminal: nil,  // No terminal for API
-            tags: [buildName],
+            platforms: [platform],
+            tag: buildName,
             target: target,
-            quiet: quiet,
             exports: exports,
-            cacheIn: [],
-            cacheOut: [],
             pull: pull,
-            containerSystemConfig: systemConfig
+            systemConfig: systemConfig
         )
 
         sendStreamMessage(" ---> Starting build process")
@@ -562,13 +641,13 @@ extension BuildRoute {
         // The image ID is the built platform's config digest, the same `Id` image inspect reports.
         let builtImage = loadedImages.first { $0.reference == imageName } ?? loadedImages.first
         var imageID: String?
-        if let builtImage, let platform = platforms.first {
+        if let builtImage {
             imageID = try? await builtImage.manifest(for: platform).config.digest
         }
         if imageID == nil {
             logger.warning("BuildRoute: could not determine the image ID of \(imageName ?? "untagged build")")
         }
-        for event in completionEvents(imageID: imageID, tag: imageName) {
+        for event in completionEvents(imageID: imageID, tag: imageName, quiet: quiet) {
             sendEvent(event)
         }
 

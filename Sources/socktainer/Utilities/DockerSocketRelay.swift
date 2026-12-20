@@ -37,6 +37,21 @@ enum DockerSocketRelay {
         }
     }
 
+    /// Claims the Docker socket destination before the generic bind parser inspects host paths.
+    static func extract(
+        binds: [String]?, mounts: [Mount]?, controlSocketPath: String
+    ) -> (relay: Match?, binds: [String]?, mounts: [Mount]?) {
+        let mountCandidates = (mounts ?? []).filter { $0.MountType.lowercased() == "bind" }
+            .map { (source: $0.Source, target: $0.Target) }
+        let candidates = (binds ?? []).compactMap(bindComponents) + mountCandidates
+        guard let relay = detect(candidates: candidates, controlSocketPath: controlSocketPath) else {
+            return (nil, binds, mounts)
+        }
+        let remainingBinds = binds?.filter { bindComponents($0)?.target != relay.guestPath }
+        let remainingMounts = mounts?.filter { !($0.MountType.lowercased() == "bind" && $0.Target == relay.guestPath) }
+        return (relay, remainingBinds, remainingMounts)
+    }
+
     /// Splits a Docker `Binds` entry (`source:target[:mode]`) into its source and target.
     static func bindComponents(_ bind: String) -> (source: String, target: String)? {
         let parts = bind.split(separator: ":").map(String.init)

@@ -164,6 +164,26 @@ struct LoopbackGatewayRewriteTests {
 @Suite("ContainerCreateRoute — peer hostname rewrite")
 struct PeerHostnameRewriteTests {
 
+    @Test("Rewrite is off by default so URLs naming another container's alias are preserved (#479)")
+    func rewriteIsOptIn() {
+        #expect(!ContainerCreateRoute.shouldRewritePeerHostnames(labels: nil))
+        #expect(!ContainerCreateRoute.shouldRewritePeerHostnames(labels: ["app": "web"]))
+        #expect(!ContainerCreateRoute.shouldRewritePeerHostnames(labels: ["socktainer.rewrite-peer-hostnames": "false"]))
+        #expect(!ContainerCreateRoute.shouldRewritePeerHostnames(labels: ["socktainer.rewrite-loopback": "true"]))
+        #expect(ContainerCreateRoute.shouldRewritePeerHostnames(labels: ["socktainer.rewrite-peer-hostnames": "true"]))
+    }
+
+    @Test("A matching URL is preserved without the label and rewritten with it (#479)")
+    func labelGatesRewrite() {
+        let env = ["DATABASE_URL=postgresql://user@db:5432/x", "PUBLIC_URL=https://supabase_db_supabase:8443"]
+        #expect(ContainerCreateRoute.peerRewrittenEnv(env, labels: nil, peers: peers) == env)
+        #expect(ContainerCreateRoute.peerRewrittenEnv(env, labels: ["app": "web"], peers: peers) == env)
+        #expect(
+            ContainerCreateRoute.peerRewrittenEnv(
+                env, labels: ["socktainer.rewrite-peer-hostnames": "true"], peers: peers)
+                == ["DATABASE_URL=postgresql://user@192.168.67.3:5432/x", "PUBLIC_URL=https://192.168.67.3:8443"])
+    }
+
     private let peers = ["supabase_db_supabase": "192.168.67.3", "db": "192.168.67.3"]
 
     @Test("@hostname:port form is rewritten")
@@ -322,6 +342,97 @@ struct ShmSizeBytesTests {
     }
 }
 
+/// Compose's `tmpfs:` key arrives as `HostConfig.Tmpfs`, not as a `Mounts` entry.
+/// Dropping it puts data a service expects in memory (a throwaway test database)
+/// on the container's disk instead.
+@Suite("ContainerCreateRoute.tmpfsMounts")
+struct TmpfsMountsTests {
+
+    private func filesystems(_ tmpfs: [String: String]) throws -> [Filesystem] {
+        try ContainerCreateRoute.tmpfsMounts(tmpfs).map {
+            guard case .filesystem(let fs) = $0 else { throw Abort(.internalServerError) }
+            return fs
+        }
+    }
+
+    @Test("Each HostConfig.Tmpfs path becomes a tmpfs mount with its Docker options")
+    func pathsBecomeTmpfsMounts() throws {
+        let mounts = try filesystems(["/var/lib/postgresql/data": "", "/run": "size=64m,mode=1777"])
+        #expect(mounts.map(\.destination) == ["/run", "/var/lib/postgresql/data"])
+        #expect(mounts.map(\.isTmpfs) == [true, true])
+        #expect(mounts[0].options == ["size=64m", "mode=1777"])
+        #expect(mounts[1].options.isEmpty)
+    }
+
+    @Test("No HostConfig.Tmpfs adds no mounts")
+    func emptyAddsNothing() throws {
+        #expect(try filesystems([:]).isEmpty)
+    }
+
+    /// Parser's error is not an `Abort`, so without the mapping the client gets a 500.
+    @Test("A relative path is rejected with 400")
+    func relativePathRejected() {
+        let error = #expect(throws: Abort.self) { try filesystems(["data": ""]) }
+        #expect(error?.status == .badRequest)
+    }
+}
+
+/// Docker distinguishes an absent list (runtime defaults) from an empty one (no
+/// paths). Collapsing `[]` to nil re-applies the default /proc masks, which makes
+/// a nested `bwrap --proc /proc` fail with EPERM inside the container.
+@Suite("ContainerCreateRoute.requestedPathOverrides")
+struct RequestedPathOverridesTests {
+
+    private func overrides(_ json: String?) throws -> (masked: [String]?, readonly: [String]?) {
+        let hostConfig = try json.map { try JSONDecoder().decode(HostConfig.self, from: Data($0.utf8)) }
+        return ContainerCreateRoute.requestedPathOverrides(hostConfig: hostConfig)
+    }
+
+    @Test("No HostConfig or absent lists stay nil so the runtime defaults apply")
+    func absentKeepsDefaults() throws {
+        for json in [nil, #"{}"#] {
+            let paths = try overrides(json)
+            #expect(paths.masked == nil)
+            #expect(paths.readonly == nil)
+        }
+    }
+
+    @Test("Empty lists stay empty so no path is masked or read-only")
+    func emptyClearsDefaults() throws {
+        let paths = try overrides(#"{"MaskedPaths":[],"ReadonlyPaths":[]}"#)
+        #expect(paths.masked == [])
+        #expect(paths.readonly == [])
+    }
+
+    @Test("Custom lists are kept verbatim")
+    func customListsKept() throws {
+        let paths = try overrides(#"{"MaskedPaths":["/proc/kcore"],"ReadonlyPaths":["/proc/sys"]}"#)
+        #expect(paths.masked == ["/proc/kcore"])
+        #expect(paths.readonly == ["/proc/sys"])
+    }
+
+    @Test("Privileged with no lists clears both, as moby does, so /proc/sys is writable")
+    func privilegedClearsDefaults() throws {
+        let paths = try overrides(#"{"Privileged":true}"#)
+        #expect(paths.masked == [])
+        #expect(paths.readonly == [])
+    }
+
+    @Test("Privileged keeps an explicit list, which moby applies after clearing")
+    func privilegedKeepsExplicitLists() throws {
+        let paths = try overrides(#"{"Privileged":true,"MaskedPaths":["/proc/kcore"]}"#)
+        #expect(paths.masked == ["/proc/kcore"])
+        #expect(paths.readonly == [])
+    }
+
+    @Test("Privileged false keeps the runtime defaults")
+    func nonPrivilegedKeepsDefaults() throws {
+        let paths = try overrides(#"{"Privileged":false}"#)
+        #expect(paths.masked == nil)
+        #expect(paths.readonly == nil)
+    }
+}
+
 @Suite("ContainerCreateRoute.resolveUser")
 struct ResolveUserTests {
 
@@ -353,6 +464,88 @@ struct ResolveUserTests {
     func emptyImageUserResolvesToRoot() {
         let user = ContainerCreateRoute.resolveUser(requestUser: nil, imageUser: "")
         #expect(user == .id(uid: 0, gid: 0))
+    }
+}
+
+@Suite("ContainerCreateRoute.resolveCommandLine")
+struct ResolveCommandLineTests {
+    private let imageEntrypoint = ["/docker-entrypoint.sh"]
+    private let imageCmd = ["/bin/bash"]
+
+    private func resolve(entrypoint: [String]?, cmd: [String]?) -> [String] {
+        ContainerCreateRoute.resolveCommandLine(
+            requestEntrypoint: entrypoint,
+            requestCmd: cmd,
+            imageEntrypoint: imageEntrypoint,
+            imageCmd: imageCmd
+        )
+    }
+
+    @Test("No request Entrypoint or Cmd runs the image's Entrypoint and Cmd")
+    func imageDefaults() {
+        #expect(resolve(entrypoint: nil, cmd: nil) == ["/docker-entrypoint.sh", "/bin/bash"])
+    }
+
+    @Test("An empty request Cmd without Entrypoint falls back to the image Cmd")
+    func emptyCmdWithoutEntrypointUsesImageCmd() {
+        #expect(resolve(entrypoint: nil, cmd: []) == ["/docker-entrypoint.sh", "/bin/bash"])
+    }
+
+    @Test("A request Cmd replaces the image Cmd and keeps the image Entrypoint")
+    func requestCmdKeepsImageEntrypoint() {
+        #expect(resolve(entrypoint: nil, cmd: ["echo", "hi"]) == ["/docker-entrypoint.sh", "echo", "hi"])
+    }
+
+    @Test("A request Entrypoint with an empty Cmd does not run the image Cmd (Compose command: [])")
+    func entrypointWithEmptyCmdIgnoresImageCmd() {
+        #expect(resolve(entrypoint: ["/bin/sh", "-c", "exec \"$@\"", "-"], cmd: []) == ["/bin/sh", "-c", "exec \"$@\"", "-"])
+    }
+
+    @Test("A request Entrypoint without Cmd does not run the image Cmd")
+    func entrypointWithoutCmdIgnoresImageCmd() {
+        #expect(resolve(entrypoint: ["/bin/sh"], cmd: nil) == ["/bin/sh"])
+    }
+
+    @Test("An empty request Entrypoint clears image defaults when Cmd is omitted")
+    func emptyEntrypointClearsImageDefaults() {
+        #expect(resolve(entrypoint: [], cmd: nil).isEmpty)
+    }
+
+    @Test("Entrypoint [\"\"] clears the entrypoint and does not run the image Cmd")
+    func blankEntrypointClears() {
+        #expect(resolve(entrypoint: [""], cmd: ["echo", "hi"]) == ["echo", "hi"])
+        #expect(resolve(entrypoint: [""], cmd: nil) == [])
+    }
+}
+
+@Suite("ContainerCreateRoute.resolveGroupAdd")
+struct ResolveGroupAddTests {
+
+    @Test("Numeric GroupAdd entries become supplementary groups, in order")
+    func numericEntriesBecomeSupplementaryGroups() {
+        let result = ContainerCreateRoute.resolveGroupAdd(["0", "33"])
+        #expect(result.gids == [0, 33])
+        #expect(result.unresolved.isEmpty)
+    }
+
+    @Test("A missing or empty GroupAdd adds no groups")
+    func missingGroupAddAddsNothing() {
+        #expect(ContainerCreateRoute.resolveGroupAdd(nil).gids.isEmpty)
+        #expect(ContainerCreateRoute.resolveGroupAdd([]).gids.isEmpty)
+    }
+
+    @Test("Duplicate and blank entries are dropped")
+    func duplicatesAndBlanksAreDropped() {
+        let result = ContainerCreateRoute.resolveGroupAdd(["0", " 0 ", "", "20"])
+        #expect(result.gids == [0, 20])
+        #expect(result.unresolved.isEmpty)
+    }
+
+    @Test("Group names and out-of-range values are reported as unresolved, not added")
+    func namesAreReportedAsUnresolved() {
+        let result = ContainerCreateRoute.resolveGroupAdd(["0", "www-data", "-1", "4294967296"])
+        #expect(result.gids == [0])
+        #expect(result.unresolved == ["www-data", "-1", "4294967296"])
     }
 }
 
@@ -852,5 +1045,529 @@ struct ContainerCreateAnonymousMountTests {
         #expect(throws: (any Error).self) {
             try ContainerCreateRoute.anonymousVolume(for: mount(target: "data", readOnly: nil))
         }
+    }
+}
+
+@Suite("ContainerCreateRoute — duplicate name")
+struct ContainerCreateRouteNameConflictTests {
+    struct RuntimeError: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    private func isNameConflict(_ error: any Error) -> Bool {
+        ContainerNameConflict.holder(of: "pg", in: error) != nil
+    }
+
+    @Test("a ContainerizationError with code .exists is a name conflict")
+    func typedExistsIsConflict() {
+        #expect(isNameConflict(ContainerizationError(.exists, message: "container already exists: pg")))
+        #expect(!isNameConflict(ContainerizationError(.notFound, message: "image not found")))
+        #expect(!isNameConflict(ContainerizationError(.internalError, message: "volume already exists")))
+    }
+
+    @Test("a taken hostname or alias is not a name conflict")
+    func hostnameExistsIsNotConflict() {
+        #expect(
+            !isNameConflict(
+                ContainerizationError(.exists, message: "hostname(s) already exist: [\"probe-host\"]")))
+        #expect(
+            !isNameConflict(ContainerizationError(.exists, message: "alias(es) already exist: [\"db\"]")))
+        #expect(
+            !isNameConflict(
+                RuntimeError(description: "exists: \"hostname(s) already exist: [\\\"probe-host\\\"]\"")))
+    }
+
+    @Test("an untyped 'exists:' error is classified as a name conflict")
+    func existsIsConflict() {
+        #expect(isNameConflict(RuntimeError(description: "exists: \"container already exists: pg\"")))
+    }
+
+    @Test("the conflict reason matches the pattern Testcontainers uses to switch to reuse")
+    func reasonMatchesTestcontainers() throws {
+        let reason = ContainerNameConflict.abort(name: "pg", holderID: "abc123").reason
+        #expect(reason.range(of: "[Tt]he container name .* is already in use by .*", options: .regularExpression) != nil)
+    }
+
+    @Test("other create-time runtime errors are not classified as a name conflict")
+    func otherErrorsAreNot() {
+        #expect(!isNameConflict(RuntimeError(description: "interrupted: XPC connection error")))
+        #expect(!isNameConflict(RuntimeError(description: "internalError: failed to bootstrap container")))
+    }
+
+    @Test("the conflict reason is Docker's wording only, without the runtime error text")
+    func reasonHasNoRuntimeText() {
+        let reason = ContainerNameConflict.abort(name: "pg", holderID: "abc123").reason
+        #expect(reason.hasPrefix("Conflict. The container name \"/pg\" is already in use by container \"abc123\"."))
+        #expect(!reason.contains("exists:"))
+    }
+}
+
+@Suite("ContainerCreateRoute — bind sources that are Unix sockets (#495)")
+struct ContainerCreateBindSourceTests {
+    /// Binds a real Unix socket named `name` so `stat` reports S_IFSOCK. The directory
+    /// name stays short: sun_path is limited to 104 bytes on Darwin.
+    private func makeUnixSocket(named name: String) throws -> (dir: String, path: String, cleanup: () -> Void) {
+        let dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("sk-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let path = (dir as NSString).appendingPathComponent(name)
+
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(fd >= 0)
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            path.utf8CString.withUnsafeBytes { src in
+                raw.copyMemory(from: UnsafeRawBufferPointer(rebasing: src.prefix(raw.count - 1)))
+            }
+        }
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(bindResult == 0)
+        return (
+            dir, path,
+            {
+                close(fd)
+                try? FileManager.default.removeItem(atPath: dir)
+            }
+        )
+    }
+
+    private func realPath(_ path: String) -> String {
+        guard let resolved = realpath(path, nil) else { return path }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    @Test("Docker socket mounts are claimed before generic Unix socket mounts")
+    func dockerSocketRelayTakesPrecedence() throws {
+        let (_, controlSocket, cleanup) = try makeUnixSocket(named: "control.sock")
+        defer { cleanup() }
+        let guestPath = "/var/run/docker.sock"
+        let unrelatedBind = "\(controlSocket):/unrelated"
+        let json = #"[{"Type":"bind","Source":"\#(controlSocket)","Target":"\#(guestPath)"}]"#
+        let mounts = try JSONDecoder().decode([Mount].self, from: Data(json.utf8))
+
+        #expect(ContainerCreateRoute.bindSource(for: controlSocket) == .socket(resolvedPath: realPath(controlSocket)))
+        for source in [guestPath, controlSocket] {
+            let plan = DockerSocketRelay.extract(
+                binds: ["\(source):\(guestPath)", unrelatedBind], mounts: nil, controlSocketPath: controlSocket)
+            #expect(plan.relay == DockerSocketRelay.Match(guestPath: guestPath, sourcePath: controlSocket))
+            #expect(plan.binds == [unrelatedBind])
+        }
+        let plan = DockerSocketRelay.extract(binds: nil, mounts: mounts, controlSocketPath: controlSocket)
+        #expect(plan.relay == DockerSocketRelay.Match(guestPath: guestPath, sourcePath: controlSocket))
+        #expect(plan.mounts?.isEmpty == true)
+    }
+
+    @Test("an existing socket named *.sock passes through instead of being dropped by name")
+    func socketNamedSockPassesThrough() throws {
+        let (_, path, cleanup) = try makeUnixSocket(named: "agent.sock")
+        defer { cleanup() }
+        #expect(ContainerCreateRoute.bindSource(for: path) == .socket(resolvedPath: realPath(path)))
+    }
+
+    @Test("an existing socket without a socket-like name passes through")
+    func socketWithPlainNamePassesThrough() throws {
+        let (_, path, cleanup) = try makeUnixSocket(named: "echo")
+        defer { cleanup() }
+        #expect(ContainerCreateRoute.bindSource(for: path) == .socket(resolvedPath: realPath(path)))
+    }
+
+    @Test("a symlink to a socket is mounted by its resolved target, never as the symlink")
+    func symlinkToSocketIsResolved() throws {
+        let (dir, path, cleanup) = try makeUnixSocket(named: "agent.sock")
+        defer { cleanup() }
+        let link = (dir as NSString).appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: path)
+        #expect(ContainerCreateRoute.bindSource(for: link) == .socket(resolvedPath: realPath(path)))
+    }
+
+    private func virtiofs(_ mount: VolumeOrFilesystem?) -> Filesystem? {
+        guard case .filesystem(let fs) = mount else { return nil }
+        return fs
+    }
+
+    @Test("a socket in HostConfig.Mounts becomes a read-only virtiofs bind, kept away from Parser.mounts")
+    func socketInMountsIsAccepted() throws {
+        let (_, path, cleanup) = try makeUnixSocket(named: "agent.sock")
+        defer { cleanup() }
+        #expect(throws: (any Error).self) { try Parser.mounts(["type=bind,source=\(path),destination=/ssh-agent"]) }
+        let json =
+            #"[{"Type":"bind","Source":"\#(path)","Target":"/ssh-agent","ReadOnly":true},"#
+            + #"{"Type":"tmpfs","Source":"","Target":"/scratch"}]"#
+        let mounts = try JSONDecoder().decode([Mount].self, from: Data(json.utf8))
+        let (other, sockets) = try ContainerCreateRoute.splitMounts(mounts, skipped: { _ in })
+        #expect(other.map(\.Target) == ["/scratch"])
+        #expect(sockets.count == 1)
+        let fs = try #require(virtiofs(sockets.first))
+        #expect(fs.source == realPath(path))
+        #expect(fs.destination == "/ssh-agent")
+        #expect(fs.options == ["ro"])
+    }
+
+    @Test("a socket bind keeps a resolved path containing ':' intact")
+    func socketBindWithColonInResolvedPath() throws {
+        let (dir, path, cleanup) = try makeUnixSocket(named: "a:b")
+        defer { cleanup() }
+        let link = (dir as NSString).appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: path)
+        guard case .socket(let resolved) = ContainerCreateRoute.bindSource(for: link) else {
+            Issue.record("expected \(link) to classify as a socket")
+            return
+        }
+        let fs = try #require(virtiofs(try ContainerCreateRoute.socketBind("\(link):/ssh-agent:ro", resolvedSource: resolved)))
+        #expect(fs.source == realPath(path))
+        #expect(fs.destination == "/ssh-agent")
+        #expect(fs.options == ["ro"])
+    }
+
+    @Test("a socket mount without a target is rejected")
+    func socketMountWithoutTargetIsRejected() {
+        #expect(throws: (any Error).self) {
+            try ContainerCreateRoute.socketBindMount(source: "/tmp/agent.sock", target: "", options: ["ro"])
+        }
+    }
+
+    @Test("a missing *.sock or *.socket source is skipped, so it is never created as a directory")
+    func missingSocketPathIsSkipped() {
+        let dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("sk-\(UUID().uuidString)")
+        #expect(ContainerCreateRoute.bindSource(for: "\(dir)/agent.sock") == .missingSocket)
+        #expect(ContainerCreateRoute.bindSource(for: "\(dir)/Agent.SOCKET") == .missingSocket)
+    }
+
+    @Test("an existing directory named *.sock is an ordinary bind source")
+    func existingDirectoryNamedSockIsOrdinary() throws {
+        let dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("sk-\(UUID().uuidString.prefix(8)).sock")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        #expect(ContainerCreateRoute.bindSource(for: dir) == .other)
+    }
+
+    @Test("a missing relative bind source in Mounts is left for the parser, not created")
+    func relativeMountSourceIsNotCreated() throws {
+        let name = "sk-rel-\(UUID().uuidString.prefix(8))"
+        let json = #"[{"Type":"bind","Source":"\#(name)","Target":"/data"}]"#
+        let mounts = try JSONDecoder().decode([Mount].self, from: Data(json.utf8))
+        let (other, sockets) = try ContainerCreateRoute.splitMounts(mounts, skipped: { _ in })
+        #expect(other.map(\.Source) == [name])
+        #expect(sockets.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: name))
+    }
+
+    @Test("ordinary sources, existing or missing, and named volumes are unaffected")
+    func ordinarySourcesAreUnaffected() {
+        #expect(ContainerCreateRoute.bindSource(for: NSTemporaryDirectory()) == .other)
+        #expect(ContainerCreateRoute.bindSource(for: "/nonexistent-\(UUID().uuidString)/data") == .other)
+        #expect(ContainerCreateRoute.bindSource(for: "myvolume") == .other)
+    }
+}
+
+@Suite("ContainerCreateRoute — apple-dns attachment options")
+struct ContainerCreateNetworkAliasAttachmentOptionsTests {
+
+    /// Collects `warn` messages without capturing a `var` in the closure.
+    private final class WarningLog {
+        var messages: [String] = []
+
+        deinit {}
+    }
+
+    private func options(
+        dnsMode: DNSMode,
+        dnsDomain: String?,
+        id: String = "abc123",
+        hostname: String = "web",
+        requestedHostname: String? = nil,
+        network: String,
+        aliases: [String] = [],
+        labels: [String: String] = [:],
+        warnings: WarningLog? = nil
+    ) -> AttachmentOptions {
+        ContainerCreateRoute.attachmentOptions(
+            dnsMode: dnsMode,
+            dnsDomain: dnsDomain,
+            id: id,
+            hostname: hostname,
+            requestedHostname: requestedHostname,
+            network: network,
+            aliases: aliases,
+            labels: labels,
+            warn: { warnings?.messages.append($0) }
+        )
+    }
+
+    private func composeLabels(number: String?) -> [String: String] {
+        var labels = [
+            "com.docker.compose.project": "myapp",
+            "com.docker.compose.service": "web",
+        ]
+        if let number {
+            labels["com.docker.compose.container-number"] = number
+        }
+        return labels
+    }
+
+    @Test("socktainer-dns mode keeps the plain hostname and registers no aliases")
+    func socktainerDNSModeKeepsPlainHostname() {
+        let result = options(
+            dnsMode: .socktainerDNS,
+            dnsDomain: "test",
+            network: "myapp_default",
+            aliases: ["web"]
+        )
+        #expect(result.hostname == "web")
+        #expect(result.aliases.isEmpty)
+    }
+
+    @Test("apple-dns mode uses the FQDN attachment hostname and zone-qualifies aliases")
+    func networkAliasQualifiesAliases() {
+        let result = options(
+            dnsMode: .appleDNS,
+            dnsDomain: "test",
+            network: "myapp",
+            aliases: ["web"]
+        )
+        #expect(result.hostname == "abc123.myapp.test")
+        #expect(result.aliases == ["web.myapp.test"])
+    }
+
+    @Test("the explicitly requested hostname preferred, the id stays reachable as an alias")
+    func requestedHostnamePreferred() {
+        let result = options(
+            dnsMode: .appleDNS,
+            dnsDomain: "test",
+            requestedHostname: "web",
+            network: "myapp",
+            aliases: ["db"]
+        )
+        #expect(result.hostname == "web.myapp.test")
+        #expect(result.aliases == ["abc123.myapp.test", "db.myapp.test"])
+    }
+
+    @Test("a non-primary compose replica gets the container-name hostname and no shared aliases")
+    func nonPrimaryComposeReplicaDropsSharedNames() {
+        // Compose sends every replica the same shared aliases.
+        let result = options(
+            dnsMode: .appleDNS,
+            dnsDomain: "test",
+            requestedHostname: "web",
+            network: "myapp",
+            aliases: ["web", "abc123"],
+            labels: composeLabels(number: "2")
+        )
+        #expect(result.hostname == "abc123.myapp.test")
+        #expect(result.aliases.isEmpty)
+    }
+
+    @Test("the shared-name drop rule needs both compose identity labels and number != 1")
+    func sharedNameDropRule() {
+        #expect(!ContainerCreateRoute.dropsSharedComposeNames(labels: [:]))
+        #expect(!ContainerCreateRoute.dropsSharedComposeNames(labels: composeLabels(number: "1")))
+        #expect(ContainerCreateRoute.dropsSharedComposeNames(labels: composeLabels(number: "2")))
+        #expect(ContainerCreateRoute.dropsSharedComposeNames(labels: composeLabels(number: nil)))
+        #expect(
+            !ContainerCreateRoute.dropsSharedComposeNames(
+                labels: ["com.docker.compose.container-number": "2"]))
+    }
+
+    @Test("the compose drop rule does not leak past the mode and network guards")
+    func dropRuleDoesNotLeakPastGuards() {
+        let inSocktainerDNS = options(
+            dnsMode: .socktainerDNS,
+            dnsDomain: "test",
+            network: "myapp",
+            aliases: ["web"],
+            labels: composeLabels(number: "2")
+        )
+        #expect(inSocktainerDNS.hostname == "web")
+        #expect(inSocktainerDNS.aliases.isEmpty)
+        let onReservedNetwork = options(
+            dnsMode: .appleDNS,
+            dnsDomain: "test",
+            network: "default",
+            aliases: ["web"],
+            labels: composeLabels(number: "2")
+        )
+        #expect(onReservedNetwork.hostname == "web")
+        #expect(onReservedNetwork.aliases.isEmpty)
+    }
+
+    @Test("an alias equal to the attachment hostname is excluded — the hostname serves the name")
+    func aliasEqualToHostnameIsExcluded() {
+        // "abc123" is the fixture container id/name — sent as an alias, as Compose does.
+        let result = options(
+            dnsMode: .appleDNS,
+            dnsDomain: "test",
+            network: "myapp",
+            aliases: ["web", "abc123"]
+        )
+        #expect(result.hostname == "abc123.myapp.test")
+        #expect(result.aliases == ["web.myapp.test"])
+    }
+
+    @Test("an alias the guest resolver may not expand warns")
+    func unexpandedAliasWarns() {
+        let warnings = WarningLog()
+        _ = options(
+            dnsMode: .appleDNS,
+            dnsDomain: "test",
+            network: "myapp",
+            aliases: ["db.example.com"],
+            warnings: warnings
+        )
+        #expect(warnings.messages.count == 1)
+        #expect(warnings.messages.first?.contains("db.example.com.myapp.test") == true)
+    }
+
+    @Test("a hostname longer than 63 chars is truncated, keeping it a valid DNS label")
+    func longHostnameIsTruncated() {
+        let result = options(
+            dnsMode: .appleDNS,
+            dnsDomain: "test",
+            requestedHostname: String(repeating: "w", count: 65),
+            network: "myapp"
+        )
+        #expect(
+            result.hostname
+                == "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww-1e3258f8a1ed.myapp.test"
+        )
+    }
+
+    @Test("a reserved network keeps the plain hostname and registers no aliases")
+    func reservedNetworkKeepsPlainHostname() {
+        let result = options(
+            dnsMode: .appleDNS,
+            dnsDomain: "test",
+            network: "default",
+            aliases: ["web"]
+        )
+        #expect(result.hostname == "web")
+        #expect(result.aliases.isEmpty)
+    }
+
+    @Test("a missing DNS domain keeps the plain hostname and registers no aliases")
+    func missingDNSDomainKeepsPlainHostname() {
+        let result = options(
+            dnsMode: .appleDNS,
+            dnsDomain: nil,
+            network: "myapp_default",
+            aliases: ["web"]
+        )
+        #expect(result.hostname == "web")
+        #expect(result.aliases.isEmpty)
+    }
+}
+
+@Suite("ContainerCreateRoute — apple-dns resolv.conf injection")
+struct ContainerCreateNetworkAliasDNSTests {
+
+    @Test("the nameserver is left to apple")
+    func nameserverIsLeftToApple() throws {
+        let dns = try #require(
+            ContainerCreateRoute.networkAliasDNS(
+                existing: ContainerConfiguration.DNSConfiguration(
+                    nameservers: ["1.1.1.1"],
+                    domain: nil,
+                    searchDomains: [],
+                    options: []
+                ),
+                networks: ["net1"],
+                dnsDomain: "test"
+            )
+        )
+        #expect(dns.nameservers.isEmpty)
+    }
+
+    @Test("per-network and bare search domains are merged, and ndots defaults to 2")
+    func mergesSearchDomainsAndNDots() throws {
+        let dns = try #require(
+            ContainerCreateRoute.networkAliasDNS(
+                existing: ContainerConfiguration.DNSConfiguration(
+                    nameservers: [],
+                    domain: "example.test",
+                    searchDomains: ["corp.example.test"],
+                    options: []
+                ),
+                networks: ["net1"],
+                dnsDomain: "test"
+            )
+        )
+        #expect(dns.nameservers.isEmpty)
+        #expect(dns.searchDomains == ["corp.example.test", "net1.test", "test"])
+        #expect(dns.options == ["ndots:2"])
+    }
+
+    @Test("the user's ndots entry is replaced by the computed one, other options are kept")
+    func replacesUserNDots() throws {
+        let dns = try #require(
+            ContainerCreateRoute.networkAliasDNS(
+                existing: ContainerConfiguration.DNSConfiguration(
+                    nameservers: [],
+                    domain: "example.test",
+                    searchDomains: [],
+                    options: ["timeout:1", "ndots:1"]
+                ),
+                networks: ["net1"],
+                dnsDomain: "test"
+            )
+        )
+        #expect(dns.options == ["timeout:1", "ndots:2"])
+    }
+
+    @Test("no named network means nothing to inject")
+    func noNetworksDisablesInjection() {
+        let dns = ContainerCreateRoute.networkAliasDNS(
+            existing: ContainerConfiguration.DNSConfiguration(
+                nameservers: [],
+                domain: "example.test",
+                searchDomains: ["corp.example.test"],
+                options: []
+            ),
+            networks: [],
+            dnsDomain: "test"
+        )
+        #expect(dns == nil)
+    }
+
+    @Test("no DNS domain means nothing to inject")
+    func noDNSDomainDisablesInjection() {
+        let dns = ContainerCreateRoute.networkAliasDNS(
+            existing: ContainerConfiguration.DNSConfiguration(
+                nameservers: [],
+                domain: "example.test",
+                searchDomains: ["corp.example.test"],
+                options: []
+            ),
+            networks: ["net1"],
+            dnsDomain: nil
+        )
+        #expect(dns == nil)
+    }
+}
+
+@Suite("ContainerCreateRoute — apple-dns alias search networks")
+struct ContainerCreateAliasSearchNetworksTests {
+
+    private func attachments(_ networks: [String]) -> [AttachmentConfiguration] {
+        networks.map { AttachmentConfiguration(network: $0, options: AttachmentOptions(hostname: "x")) }
+    }
+
+    @Test("named networks are sorted; reserved ones are excluded")
+    func sortsNamedNetworksAndDropsReserved() {
+        let networks = ContainerCreateRoute.aliasSearchNetworks(
+            attachments(["zeta", "myapp_default", "alpha", "bridge", "host", "none"])
+        )
+        #expect(networks == ["alpha", "myapp_default", "zeta"])
+    }
+
+    @Test("only reserved networks means nothing to inject")
+    func onlyReservedNetworksYieldsEmptyList() {
+        let networks = ContainerCreateRoute.aliasSearchNetworks(
+            attachments(["bridge", "none"])
+        )
+        #expect(networks.isEmpty)
     }
 }

@@ -39,20 +39,29 @@ extension ContainerInspectRoute {
     /// container's configured attachments regardless of run state. Falling
     /// back to the persisted `configuration.networks` keeps that parity,
     /// though the IP/gateway are unknown without a live sandbox.
-    private static func networkEndpoints(for container: ContainerSnapshot) -> [String: ContainerEndpointSettings] {
+    private static func networkEndpoints(for container: ContainerSnapshot, dnsDomain: String?) -> [String: ContainerEndpointSettings] {
         // uniquingKeysWith rather than uniqueKeysWithValues: nothing in Attachment's array-based
         // storage guarantees distinct .network names, and a duplicate would otherwise trap.
+        let aliasesByNetwork = container.configuration.endpointAliasesByNetwork(dnsDomain: dnsDomain)
         if !container.networks.isEmpty {
             return Dictionary(
                 container.networks.map { attachment in
-                    (attachment.network, ContainerEndpointSettings.live(attachment))
+                    (attachment.network, ContainerEndpointSettings.live(attachment, aliases: aliasesByNetwork[attachment.network]))
                 },
                 uniquingKeysWith: { first, _ in first }
             )
         }
         return Dictionary(
             container.configuration.networks.map { attachment in
-                (attachment.network, ContainerEndpointSettings.configured(networkID: attachment.network))
+                (
+                    attachment.network,
+                    ContainerEndpointSettings.configured(
+                        networkID: attachment.network,
+                        aliases: attachment.options.aliases.map {
+                            NetworkAliasDNS.unqualify($0, network: attachment.network, dnsDomain: dnsDomain)
+                        }
+                    )
+                )
             },
             uniquingKeysWith: { first, _ in first }
         )
@@ -141,7 +150,7 @@ extension ContainerInspectRoute {
                 Shell: nil  // no mechanism to derive this value
             )
 
-            let mounts = container.configuration.mounts.map { mount in
+            let mounts = DockerEnvFile.reported(container.configuration.mounts).map { mount in
                 let mountType: String
                 let mountName: String?
 
@@ -175,24 +184,17 @@ extension ContainerInspectRoute {
                 )
             }
 
-            // dockerd reports the same published bindings under both
-            // `HostConfig.PortBindings` and `NetworkSettings.Ports`.
-            let portBindings = Dictionary(
-                grouping: container.configuration.publishedPorts,
-                by: { "\($0.containerPort)/\($0.proto.rawValue)" }
-            ).mapValues { bindings in
-                bindings.map { PortBinding(HostIp: $0.hostAddress.description, HostPort: "\($0.hostPort)") }
-            }
-
-            // Real values where the runtime knows them (issue #17); the
-            // remaining HostConfig keys encode as moby's zero defaults.
-            // `memoryInBytes`/`cpus` are the limits Apple Container actually
-            // enforces (its defaults apply when the request omitted them);
-            // `shmSize` was defaulted at create time to Docker's 64 MiB.
+            let publishedPorts = Dictionary(grouping: container.configuration.publishedPorts, by: { "\($0.containerPort)/\($0.proto.rawValue)" })
+                .mapValues { bindings in
+                    bindings.map { PortBinding(HostIp: $0.hostAddress.description, HostPort: "\($0.hostPort)") }
+                }
+            // `--rm`, as recorded when the container was created: Apple Container's snapshot
+            // does not carry it. Docker reports false for a container created without it.
+            let autoRemove = await PreStartInjectionStore.shared.createOptions(containerId: container.id).autoRemove
             let hostConfig = HostConfig(
                 restartPolicy: restartPolicy,
                 // What the client asked for, as Docker reports it; what was bound is in NetworkSettings.
-                portBindings: Self.hostConfigPortBindings(labels: container.configuration.labels, published: portBindings),
+                portBindings: Self.hostConfigPortBindings(labels: container.configuration.labels, published: publishedPorts),
                 memory: Int(clamping: container.configuration.resources.memoryInBytes),
                 nanoCpus: container.configuration.resources.cpus * 1_000_000_000,
                 shmSize: container.configuration.shmSize.map { Int(clamping: $0) },
@@ -204,19 +206,20 @@ extension ContainerInspectRoute {
                 dnsSearch: container.configuration.dns.flatMap { $0.searchDomains.isEmpty ? nil : $0.searchDomains },
                 dnsOptions: container.configuration.dns.flatMap { $0.options.isEmpty ? nil : $0.options },
                 maskedPaths: container.configuration.maskedPaths,
-                readonlyPaths: container.configuration.readonlyPaths
+                readonlyPaths: container.configuration.readonlyPaths,
+                autoRemove: autoRemove
             )
 
             // Enhanced network settings with proper port mapping. The
             // deprecated DefaultNetworkSettings block mirrors the endpoint of
             // the container's first live network, like dockerd does; a stopped
             // container has no live attachment and the encoder emits "" / 0.
-            let networkEndpoints = Self.networkEndpoints(for: container)
-            let primaryEndpoint = container.networks.first.map(ContainerEndpointSettings.live)
+            let networkEndpoints = Self.networkEndpoints(for: container, dnsDomain: req.application.dnsDomain)
+            let primaryEndpoint = container.networks.first.map { ContainerEndpointSettings.live($0) }
             let networkSettings = ContainerNetworkSettings(
                 Bridge: nil,
                 SandboxID: nil,
-                Ports: portBindings,
+                Ports: publishedPorts,
                 SandboxKey: nil,
                 EndpointID: primaryEndpoint?.EndpointID,
                 Gateway: primaryEndpoint?.Gateway,
@@ -247,26 +250,21 @@ extension ContainerInspectRoute {
             // moby represents unknown timestamps as Go's zero time — dockerd
             // emits `0001-01-01T00:00:00Z`, which parses as a timestamp, unlike
             // the empty string previously sent here (issue #8).
-            let dockerZeroTime = "0001-01-01T00:00:00Z"
+            let dockerZeroTime = AppleContainerTimestampResolver.dockerZeroTime
             let startedAt =
                 container.startedDate
                 .map { AppleContainerTimestampResolver.iso8601Timestamp($0) }
                 ?? dockerZeroTime
 
-            // moby resets ExitCodeValue to 0 on every start (container/state.go
-            // setRunning) and its zero value covers a container that never ran.
-            // "Never ran" is not `startedDate == nil` — a runtime restart nils the
-            // start time of everything that had been running — so confirm against
-            // the runtime's on-disk boot record the same way
-            // MobyContainerStatus.state(for:) does; otherwise every container that
-            // outlived a restart took the zero here (issue #20).
+            // A running container has no exit code for its current run. A failed
+            // start can record a code even when the init process never ran.
             let exitCode: Int32
-            if container.status == .running || (container.startedDate == nil && !ContainerRunHistory.hasRun(id: container.id)) {
+            if container.status == .running {
                 exitCode = 0
+            } else if let recorded = await MobyContainerStatus.recordedExitCode(for: container) {
+                exitCode = recorded
             } else {
-                // The recorded code, or the unknown sentinel when no daemon lifetime
-                // observed the exit — never a fabricated 0.
-                exitCode = await MobyContainerStatus.exitCode(for: container)
+                exitCode = container.hasNeverStarted ? 0 : ContainerExitCodeStore.unknownExitCode
             }
 
             let containerState: ContainerState = ContainerState(

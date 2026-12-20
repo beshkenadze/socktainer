@@ -93,28 +93,14 @@ struct DockerNetworkFilterUtility {
     // parses network filters from a query string, optionally defaulting to dangling only
     // dangling networks are networks with no containers are attached to them
     static func parseNetworkFilters(filtersParam: String?, defaultDangling: Bool, logger: Logger) throws -> [String: [String]] {
-        let decoded = try DockerFilterDecoder.decode(filtersParam, booleanKeys: ["dangling"])
-
-        // Validate keys — the full set moby accepts for network list
-        // (docker network ls -f): dangling, driver, id, label, name,
-        // scope, type. Must stay in sync with the knownKeys handled by
-        // ClientNetworkService.applyFilters.
-        let allowedKeys: Set<String> = ["dangling", "driver", "id", "label", "name", "scope", "type"]
-        let filterKeys = Set(decoded.keys)
-        if !filterKeys.isSubset(of: allowedKeys) {
-            logger.warning("Invalid filter key(s) found: \(filterKeys.subtracting(allowedKeys))")
-            throw Abort(.badRequest, reason: "Invalid filter key(s) found: \(filterKeys.subtracting(allowedKeys))")
-        }
-
-        // An all-false bool map carries no values, so it filters nothing
-        var parsedFilters = decoded.filter { !$0.value.isEmpty }
-        logger.debug("Decoded filters: \(parsedFilters)")
-
         if filtersParam == nil, defaultDangling {
-            parsedFilters["dangling"] = ["true"]
             logger.debug("No filters provided, defaulting to prune only dangling networks.")
+            return ["dangling": ["true"]]
         }
-        return parsedFilters
+        let parsed = try DockerFilterParser.parse(
+            filtersParam, allowedKeys: ["dangling", "driver", "id", "label", "name", "scope", "type"])
+        logger.debug("Decoded filters: \(parsed)")
+        return parsed
     }
 }
 
@@ -137,23 +123,8 @@ struct DockerContainerFilterUtility {
 
     static func parseContainerFilters(filtersParam: String?, logger: Logger) throws -> [String: [String]] {
         let allowedKeys: Set<String> = [
-            "status",
-            "exited",
-            "label",
-            "name",
-            "id",
-            "ancestor",
-            "before",
-            "since",
-            "health",
-            "volume",
-            "expose",
-            "health",
-            "isolation",
-            "is-task",
-            "network",
-            "publish",
-            "since",
+            "status", "exited", "label", "name", "id", "ancestor", "before", "since", "health",
+            "volume", "expose", "isolation", "is-task", "network", "publish",
         ]
         let decoded = try DockerFilterDecoder.decode(filtersParam)
         // Validate keys
@@ -251,10 +222,6 @@ struct DockerImageFilterUtility {
         return decoded
     }
 
-    /// True only for an actual JSON boolean node. `JSONSerialization` bridges
-    /// both JSON booleans and numbers to `NSNumber`, so plain `is Bool`/`as?
-    /// Bool` casts also accept a JSON `1`/`0` as `true`/`false` — checking the
-    /// underlying CoreFoundation type tells them apart.
     static func isJSONBool(_ value: Any) -> Bool {
         guard let number = value as? NSNumber else { return false }
         return CFGetTypeID(number) == CFBooleanGetTypeID()
@@ -334,5 +301,20 @@ struct DockerBuildFilterUtility {
         }
 
         return totalSeconds > 0 ? totalSeconds : nil
+    }
+}
+
+/// Validates the keys for routes that declare their accepted filter sets.
+enum DockerFilterParser {
+    static func parse(
+        _ param: String?,
+        allowedKeys: Set<String>,
+        keepEmptyMaps: Bool = false,
+        unknownKeyReason: (Set<String>) -> String = { "Invalid filter key(s) found: \($0.sorted())" }
+    ) throws -> [String: [String]] {
+        let parsed = try DockerFilterDecoder.decode(param, booleanKeys: allowedKeys.intersection(["dangling"]))
+        let unknown = Set(parsed.keys).subtracting(allowedKeys)
+        guard unknown.isEmpty else { throw Abort(.badRequest, reason: unknownKeyReason(unknown)) }
+        return keepEmptyMaps ? parsed : parsed.filter { !$0.value.isEmpty }
     }
 }

@@ -26,7 +26,7 @@ struct SharedRuntimeProcess: Equatable, Sendable {
     let user: ProcessConfiguration.User
 
     static func resolve(body: CreateContainerRequest, image: ContainerizationOCI.ImageConfig?) throws -> SharedRuntimeProcess {
-        let commandLine = try ContainerCreateRoute.resolveCommandLine(
+        let commandLine = try ContainerCreateRoute.resolveExecutable(
             requestEntrypoint: body.Entrypoint, requestCmd: body.Cmd,
             imageEntrypoint: image?.entrypoint, imageCmd: image?.cmd)
         // The create route also rewrites the environment, but only for named networks, which an

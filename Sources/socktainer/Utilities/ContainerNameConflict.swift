@@ -15,17 +15,23 @@ enum ContainerNameConflict {
     /// The container that holds `name`, as the runtime's refusal names it; nil when `error` is not
     /// a refusal of `name` because it is in use.
     static func holder(of name: String, in error: Error) -> String? {
-        guard let error = error as? ContainerizationError, error.code == .exists else {
-            return nil
+        let message: String
+        if let error = error as? ContainerizationError {
+            guard error.code == .exists else { return nil }
+            message = error.message
+        } else {
+            let description = String(describing: error)
+            guard description.hasPrefix("exists: ") else { return nil }
+            message = String(description.dropFirst("exists: ".count)).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
         }
-        if error.message == "container already exists: \(name)" {
+        if message == "container already exists: \(name)" {
             return name
         }
         let prefix = "container '\(name)' cannot be created: on this file system its name is the same as that of the existing container '"
-        guard error.message.hasPrefix(prefix), error.message.hasSuffix("'"), error.message.count > prefix.count + 1 else {
+        guard message.hasPrefix(prefix), message.hasSuffix("'"), message.count > prefix.count + 1 else {
             return nil
         }
-        return String(error.message.dropFirst(prefix.count).dropLast())
+        return String(message.dropFirst(prefix.count).dropLast())
     }
 
     static func abort(name: String, holderID: String) -> Abort {

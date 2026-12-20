@@ -51,6 +51,8 @@ enum ClientArchiveError: Error, LocalizedError {
     case rootfsNotFound(id: String)
     case invalidPath(path: String)
     case notADirectory(path: String)
+    /// The uploaded archive is corrupt or truncated: the client's fault.
+    case invalidArchive(reason: String)
     case operationFailed(message: String)
 
     var errorDescription: String? {
@@ -65,6 +67,8 @@ enum ClientArchiveError: Error, LocalizedError {
             return "Invalid path: \(path)"
         case .notADirectory(let path):
             return "Extraction point is not a directory: \(path)"
+        case .invalidArchive(let reason):
+            return "Invalid archive: \(reason)"
         case .operationFailed(let message):
             return "Archive operation failed: \(message)"
         }
@@ -401,7 +405,18 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
         let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
-        guard reader.exists(FilePath(normalizedPath)) else {
+        let existsInRootfs = reader.exists(FilePath(normalizedPath))
+        // The rootfs reader cannot see volume and bind mounts; a running
+        // container answers through an exec in its own mount namespace.
+        if readsThroughGuest(
+            path: normalizedPath,
+            isRunning: container.status == .running,
+            mountDestinations: container.configuration.mounts.map(\.destination),
+            existsInRootfs: existsInRootfs)
+        {
+            return try await statPathViaGuestShell(container: container, path: normalizedPath)
+        }
+        guard existsInRootfs else {
             throw ClientArchiveError.pathNotFound(path: normalizedPath)
         }
 
@@ -415,6 +430,10 @@ struct ClientArchiveService: ClientArchiveProtocol {
         )
     }
 
+    /// Serve GET /containers/{id}/archive: a tar of `path` and its stat. The
+    /// path is read from the rootfs image, or through a guest exec when the
+    /// container is running and the path is under a mount or missing from the
+    /// rootfs (`readsThroughGuest`).
     func getArchive(container: ContainerSnapshot, path: String) async throws -> (tarData: Data, stat: PathStat) {
         if let fromGuest = try await readThroughGuest(container: container, path: path) {
             return fromGuest
@@ -436,7 +455,19 @@ struct ClientArchiveService: ClientArchiveProtocol {
         // resolution, a final-component symlink is reported as the symlink
         // itself (linkTarget + symlink tar entry, dangling included), while
         // intermediate symlink components are followed.
-        guard reader.exists(FilePath(normalizedPath)) || reader.exists(FilePath(normalizedPath), followSymlinks: false) else {
+        let existsInRootfs =
+            reader.exists(FilePath(normalizedPath)) || reader.exists(FilePath(normalizedPath), followSymlinks: false)
+        // Paths on volume and bind mounts are invisible to the rootfs reader;
+        // a running container serves them through a guest exec.
+        if readsThroughGuest(
+            path: normalizedPath,
+            isRunning: container.status == .running,
+            mountDestinations: container.configuration.mounts.map(\.destination),
+            existsInRootfs: existsInRootfs)
+        {
+            return try await getArchiveViaGuestShell(container: container, path: normalizedPath)
+        }
+        guard existsInRootfs else {
             throw ClientArchiveError.pathNotFound(path: normalizedPath)
         }
 
@@ -794,6 +825,10 @@ struct ClientArchiveService: ClientArchiveProtocol {
         let guestPath: String
         let kind: Kind
         let mode: UInt32
+        // Owner and mtime recorded in the tar, applied as Docker Engine does.
+        var uid: UInt32? = nil
+        var gid: UInt32? = nil
+        var mtime: Int64? = nil
     }
 
     /// Inject the archive into a RUNNING container.
@@ -806,8 +841,8 @@ struct ClientArchiveService: ClientArchiveProtocol {
     ///  1. runs ONE `/bin/sh` exec in the guest that validates the destination
     ///     (404/400/conflict semantics that copyIn cannot express) and creates
     ///     missing directories and symlinks (`mkdir` skips existing dirs), then
-    ///  2. streams each regular file individually over vsock via the daemon's
-    ///     copyIn API with the mode recorded in the tar.
+    ///  2. writes each regular file through its own exec (`fileWriteCommand`)
+    ///     with the owner, mode and mtime recorded in the tar.
     private func putArchiveViaCopyIn(
         container: ContainerSnapshot,
         destinationPath: String,
@@ -842,12 +877,11 @@ struct ClientArchiveService: ClientArchiveProtocol {
             guard FileManager.default.fileExists(atPath: stagedURL.path) else {
                 throw ClientArchiveError.operationFailed(message: "archive entry missing after extraction: \(file.relativePath)")
             }
-            if Self.needsGuestShell(file.guestPath, mountDestinations: mountDestinations, resolved: resolved) {
+            if file.uid != nil || file.mtime != nil || Self.needsGuestShell(file.guestPath, mountDestinations: mountDestinations, resolved: resolved) {
                 try await writeFileThroughGuestShell(
                     container: container,
                     source: stagedURL,
-                    guestPath: file.guestPath,
-                    mode: file.mode
+                    file: file
                 )
                 continue
             }
@@ -865,11 +899,21 @@ struct ClientArchiveService: ClientArchiveProtocol {
         }
     }
 
-    /// Parse the uploaded tar into a copy plan.
-    private func parseArchiveEntries(tarPath: URL, destinationPath: String) throws -> [ArchiveEntryPlan] {
+    /// Refuse an uploaded archive whose stream failed while it was read, as
+    /// `invalidArchive`, so the route answers 400 rather than 500.
+    static func throwIfCorrupt(_ reader: ArchiveReader) throws {
+        do {
+            try reader.throwIfStreamFailed()
+        } catch {
+            throw ClientArchiveError.invalidArchive(reason: "\(error)")
+        }
+    }
+
+    /// Parse the uploaded tar into a copy plan. The upload may be compressed.
+    func parseArchiveEntries(tarPath: URL, destinationPath: String) throws -> [ArchiveEntryPlan] {
         let archiveReader = try ArchiveReader(
             format: .paxRestricted,
-            filter: .none,
+            filter: ArchiveUtility.compressionFilter(of: tarPath),
             file: tarPath
         )
 
@@ -888,20 +932,30 @@ struct ClientArchiveService: ClientArchiveProtocol {
             }
 
             let mode = UInt32(entry.permissions) & 0o7777
+            let uid = entry.owner.map { UInt32($0) }
+            let gid = entry.group.map { UInt32($0) }
+            let mtime = entry.modificationDate.map { Int64($0.timeIntervalSince1970.rounded(.down)) }
+            let kind: ArchiveEntryPlan.Kind
             switch entry.fileType {
             case .directory:
-                plan.append(.init(relativePath: relativePath, guestPath: guestPath, kind: .directory, mode: mode))
+                kind = .directory
             case .regular:
-                plan.append(.init(relativePath: relativePath, guestPath: guestPath, kind: .file, mode: mode))
+                kind = .file
             case .symbolicLink:
                 guard let target = entry.symlinkTarget else { continue }
-                plan.append(.init(relativePath: relativePath, guestPath: guestPath, kind: .symlink(target: target), mode: mode))
+                kind = .symlink(target: target)
             default:
                 throw ClientArchiveError.operationFailed(
                     message: "unsupported archive entry type for copy into a running container: \(relativePath)")
             }
+            plan.append(
+                .init(
+                    relativePath: relativePath, guestPath: guestPath, kind: kind, mode: mode,
+                    uid: uid, gid: gid, mtime: mtime))
         }
-        try archiveReader.throwIfStreamFailed()
+        // A corrupt or truncated stream ends the iteration without throwing:
+        // refuse it rather than copy the entries that happened to decode.
+        try Self.throwIfCorrupt(archiveReader)
         return plan
     }
 
@@ -1015,7 +1069,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         let (exitCode, stderrText, report, _) = try await runGuestProcess(
             container: container,
             configuration: launch.configuration,
-            stdin: launch.stdin,
+            stdin: .data(launch.stdin),
             purpose: "validation",
             stdoutLimit: reportLimit
         )
@@ -1034,27 +1088,69 @@ struct ClientArchiveService: ClientArchiveProtocol {
         }
     }
 
+    func fileWriteCommand(for file: ArchiveEntryPlan) -> String {
+        let quoted = shellSingleQuoted(file.guestPath)
+        var steps = ["cat > \(quoted)"]
+        if let uid = file.uid, let gid = file.gid {
+            steps.append("chown \(uid):\(gid) \(quoted)")
+        }
+        steps.append("chmod \(String(format: "%04o", file.mode & 0o7777)) \(quoted)")
+        if let mtime = file.mtime {
+            steps.append("touch -c -d @\(mtime) \(quoted)")
+        }
+        return steps.joined(separator: " && ")
+    }
+
+    /// Stream the file at `source` to a guest process's stdin in 64 KiB chunks
+    /// and close it. Throws when a read or a write fails, so a short write is
+    /// never reported as a complete copy. stdin is closed on every path: the
+    /// guest `cat` then sees EOF instead of waiting forever.
+    static func streamFileToStdin(writer: FileHandle, source: URL, queue: DispatchQueue = stdinFeedQueue) async throws {
+        _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+        let reader: FileHandle
+        do {
+            reader = try FileHandle(forReadingFrom: source)
+        } catch {
+            try? writer.close()
+            throw error
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                defer {
+                    try? reader.close()
+                    try? writer.close()
+                }
+                do {
+                    while let chunk = try reader.read(upToCount: 1 << 16), !chunk.isEmpty {
+                        try writer.write(contentsOf: chunk)
+                    }
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     /// Write one file below a mount, where `copyIn` cannot reach, through a shell in the container's
     /// own mount namespace. Needs only `sh`, `cat` and `chmod`, like the preparation script.
     private func writeFileThroughGuestShell(
         container: ContainerSnapshot,
         source: URL,
-        guestPath: String,
-        mode: UInt32
+        file: ArchiveEntryPlan
     ) async throws {
+        let guestPath = file.guestPath
         var processConfig = container.configuration.initProcess
         processConfig.executable = "/bin/sh"
-        processConfig.arguments = ["-c", "cat > \"$1\" && chmod \"$2\" \"$1\"", "sh", guestPath, String(mode, radix: 8)]
+        processConfig.arguments = ["-c", fileWriteCommand(for: file)]
         processConfig.terminal = false
         // As root, so restrictive permissions on parent directories cannot get in the way.
         processConfig.user = .id(uid: 0, gid: 0)
 
-        // Mapped, not read: the pages come off the disk as the guest takes them.
-        let contents = try Data(contentsOf: source, options: .alwaysMapped)
         let (exitCode, stderrText, _, stdinError) = try await runGuestProcess(
             container: container,
             configuration: processConfig,
-            stdin: contents,
+            stdin: .file(source),
             purpose: "copying \(guestPath)"
         )
         guard exitCode == 0 else {
@@ -1073,10 +1169,15 @@ struct ClientArchiveService: ClientArchiveProtocol {
     /// after a clean exit, the error of the stdin write: a shell that read to the end has also let
     /// the write finish, while one that failed may have stopped reading, and its own exit code is
     /// then the error to report.
+    private enum GuestStdin {
+        case data(Data)
+        case file(URL)
+    }
+
     private func runGuestProcess(
         container: ContainerSnapshot,
         configuration: ProcessConfiguration,
-        stdin: Data,
+        stdin: GuestStdin,
         purpose: String,
         stdoutLimit: Int? = nil
     ) async throws -> (exitCode: Int32, stderr: String, stdout: String?, stdinError: Error?) {
@@ -1105,30 +1206,32 @@ struct ClientArchiveService: ClientArchiveProtocol {
         }
 
         let (feedResult, feedDone) = AsyncStream<Error?>.makeStream()
-        Self.feedStdin(writer: pipes.stdin!.write, data: stdin) { error in
-            feedDone.yield(error)
-            feedDone.finish()
+        let writer = pipes.stdin!.write
+        switch stdin {
+        case .data(let data):
+            Self.feedStdin(writer: writer, data: data) { error in
+                feedDone.yield(error)
+                feedDone.finish()
+            }
+        case .file(let source):
+            Task {
+                do {
+                    try await Self.streamFileToStdin(writer: writer, source: source)
+                } catch {
+                    feedDone.yield(error)
+                }
+                feedDone.finish()
+            }
         }
 
         // Drain stderr concurrently (capped at 16 KiB) while waiting.
         // collectOutput() is not used here because it reads unboundedly via
         // readDataToEndOfFile(); this capped reader prevents runaway memory growth.
-        let stderrReader = pipes.stderr!.read
-        let stderrTask = Task.detached { () -> Data in
-            defer { try? stderrReader.close() }
-            var collected = Data()
-            while let chunk = try? stderrReader.read(upToCount: 4096), !chunk.isEmpty {
-                if collected.count < 16 * 1024 {
-                    collected.append(chunk)
-                }
-            }
-            return collected
-        }
-        let stdoutReader = pipes.stdout?.read
-        let stdoutTask = Task.detached { () -> Data? in
-            guard let stdoutReader, let stdoutLimit else { return nil }
-            defer { try? stdoutReader.close() }
-            return Self.readAll(stdoutReader, limit: stdoutLimit)
+        let stderrTask = Self.drainCapped(pipes.stderr!.read)
+        let stdoutTask = Task.detached {
+            guard let limit = stdoutLimit, let reader = pipes.stdout?.read else { return nil as Data? }
+            defer { try? reader.close() }
+            return Self.readAll(reader, limit: limit)
         }
 
         let exitCode: Int32
@@ -1153,6 +1256,17 @@ struct ClientArchiveService: ClientArchiveProtocol {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let stdoutText = await stdoutTask.value.map { String(decoding: $0, as: UTF8.self) }
         return (exitCode, stderrText, stdoutText, stdinError)
+    }
+
+    static func drainCapped(_ reader: FileHandle, limit: Int = 16 * 1024) -> Task<Data, Never> {
+        Task.detached {
+            defer { try? reader.close() }
+            var collected = Data()
+            while let chunk = try? reader.read(upToCount: 4096), !chunk.isEmpty {
+                collected.append(contentsOf: chunk.prefix(max(0, limit - collected.count)))
+            }
+            return collected
+        }
     }
 
     /// Everything `reader` holds up to its end, or nil when that is more than `limit` bytes. The rest
@@ -1278,20 +1392,24 @@ struct ClientArchiveService: ClientArchiveProtocol {
         }
 
         // Explicit directory entries: create missing ones with the archived
-        // mode (parents first); never touch directories that already exist.
+        // mode and owner (parents first); never touch directories that already exist.
         let directories =
             entries
-            .compactMap { entry -> (path: String, mode: UInt32)? in
-                guard case .directory = entry.kind else { return nil }
-                return (entry.guestPath, entry.mode)
+            .filter {
+                guard case .directory = $0.kind else { return false }
+                return true
             }
-            .sorted { $0.path.count < $1.path.count }
+            .sorted { $0.guestPath.count < $1.guestPath.count }
         for directory in directories {
-            let quoted = shellSingleQuoted(directory.path)
-            let parent = shellSingleQuoted((directory.path as NSString).deletingLastPathComponent)
+            let quoted = shellSingleQuoted(directory.guestPath)
+            let parent = shellSingleQuoted((directory.guestPath as NSString).deletingLastPathComponent)
             let octal = String(directory.mode, radix: 8)
+            var create = "mkdir -p \(parent) && mkdir -m \(octal) \(quoted)"
+            if let uid = directory.uid, let gid = directory.gid {
+                create += " && chown \(uid):\(gid) \(quoted)"
+            }
             lines.append(
-                "if [ ! -d \(quoted) ]; then mkdir -p \(parent) && mkdir -m \(octal) \(quoted) || { echo \"failed to create directory \(directory.path)\" >&2; exit 44; }; fi")
+                "if [ ! -d \(quoted) ]; then \(create) || { echo \"failed to create directory \(directory.guestPath)\" >&2; exit 44; }; fi")
         }
 
         // Implicit parents of file/symlink entries (mkdir -p is a no-op on
@@ -1339,6 +1457,309 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
     private func shellSingleQuoted(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    // MARK: - Guest-exec reads for paths the rootfs reader cannot see
+
+    /// Parsed `stat` output for a guest path.
+    struct GuestPathProbe: Equatable {
+        let rawMode: UInt32  // full st_mode (type bits + permissions)
+        let size: UInt64
+        let mtime: Int64
+        let uid: UInt32
+        let gid: UInt32
+        let linkTarget: String
+    }
+
+    /// How GET /archive reads a guest path.
+    enum GuestReadKind: Equatable {
+        case directory
+        case symlink
+        case regular
+        /// Device, FIFO or socket: archived as a header-only entry, its
+        /// contents never read (`cat /dev/zero` never ends, a FIFO blocks).
+        case special(URLFileResourceType)
+    }
+
+    /// What the guest `stat` probe's exit status says about the path.
+    enum GuestProbeStatus: Equatable {
+        case found
+        case missing
+        case failed
+    }
+
+    /// Whether a stat or archive read of `path` goes through a guest exec
+    /// rather than the rootfs reader.
+    /// A path at or under a mount point always goes to the guest: the rootfs
+    /// only has the (usually empty) mount-point directory, and anything it
+    /// holds beneath the mount is hidden from the container.
+    func readsThroughGuest(path: String, isRunning: Bool, mountDestinations: [String], existsInRootfs: Bool) -> Bool {
+        guard isRunning else { return false }
+        return !existsInRootfs || mountDestinations.contains { isPath(path, atOrUnder: $0) }
+    }
+
+    /// Component-wise prefix test: `/data` covers `/data` and `/data/x`, not `/database`.
+    func isPath(_ path: String, atOrUnder mountPoint: String) -> Bool {
+        let mount = mountPoint.split(separator: "/")
+        guard !mount.isEmpty else { return false }
+        let components = path.split(separator: "/")
+        return components.count >= mount.count && Array(components.prefix(mount.count)) == mount
+    }
+
+    /// The probe script: exit 40 when the path does not exist, otherwise one
+    /// `stat` line, followed by the link target for a symlink. `stat` (GNU and
+    /// busybox) does not follow a final-component symlink by default, matching
+    /// the rootfs reader's lstat-like semantics.
+    func guestStatScript(path: String) -> String {
+        let quoted = shellSingleQuoted(path)
+        return "p=\(quoted); if [ ! -e \"$p\" ] && [ ! -L \"$p\" ]; then exit 40; fi; "
+            + "stat -c '%f %s %Y %u %g' \"$p\" || exit 41; if [ -L \"$p\" ]; then readlink \"$p\" || exit 41; fi"
+    }
+
+    /// Map the exit code of `guestStatScript` to found, missing or failed.
+    func guestProbeStatus(exitCode: Int32) -> GuestProbeStatus {
+        switch exitCode {
+        case 0: return .found
+        // 126/127: the shell could not run the probe (no /bin/sh or no stat in a
+        // distroless or scratch image) — report what the rootfs reader would.
+        case 40, 126, 127: return .missing
+        default: return .failed
+        }
+    }
+
+    /// Parse the probe's output; nil when it is not a `stat` line.
+    func parseGuestStat(_ text: String) -> GuestPathProbe? {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard let first = lines.first else { return nil }
+        let fields = first.split(separator: " ")
+        guard fields.count >= 5,
+            let rawMode = UInt32(fields[0], radix: 16),
+            let size = UInt64(fields[1]),
+            let mtime = Int64(fields[2]),
+            let uid = UInt32(fields[3]),
+            let gid = UInt32(fields[4])
+        else {
+            return nil
+        }
+        let linkTarget = lines.count > 1 ? lines[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        return GuestPathProbe(rawMode: rawMode, size: size, mtime: mtime, uid: uid, gid: gid, linkTarget: linkTarget)
+    }
+
+    /// How GET /archive reads a guest path, from the file type bits of its
+    /// `stat` mode: devices, FIFOs and sockets become header-only entries.
+    func guestReadKind(rawMode: UInt32) -> GuestReadKind {
+        switch rawMode & 0xF000 {
+        case 0x4000: return .directory
+        case 0xA000: return .symlink
+        case 0x2000: return .special(.characterSpecial)
+        case 0x6000: return .special(.blockSpecial)
+        case 0x1000: return .special(.namedPipe)
+        case 0xC000: return .special(.socket)
+        default: return .regular
+        }
+    }
+
+    /// The guest command that reads a regular file for GET /archive, bounded
+    /// by the size the probe reported: a file that grows while it is read (a
+    /// log being written) must not stream past the size in the tar header.
+    func guestRegularFileReadCommand(path: String, size: UInt64) -> String {
+        "head -c \(size) \(shellSingleQuoted(path))"
+    }
+
+    /// The guest command that archives a directory for GET /archive: entries
+    /// are prefixed with the directory's own name, as the rootfs reader's
+    /// (`extractPathToDirectory`) and Docker's are; the root is archived as `.`.
+    func guestDirectoryArchiveCommand(path: String) -> String {
+        let check = "command -v tar >/dev/null 2>&1 || exit 42; "
+        let name = (path as NSString).lastPathComponent
+        guard path != "/", !name.isEmpty, name != "/" else {
+            return check + "tar -cf - -C '/' ."
+        }
+        let parent = (path as NSString).deletingLastPathComponent
+        return check + "tar -cf - -C \(shellSingleQuoted(parent.isEmpty ? "/" : parent)) \(shellSingleQuoted(name))"
+    }
+
+    /// Run `/bin/sh -c <command>` in the RUNNING container as root, capturing
+    /// stdout in full and stderr capped at 16 KiB.
+    /// The exec in `runGuestCommand` could not be created or started.
+    private struct GuestExecLaunchFailure: Error {
+        let message: String
+    }
+
+    /// `runGuestCommand` for reads that must succeed: a launch failure is an
+    /// operation failure.
+    private func runGuestCommandOrFail(
+        container: ContainerSnapshot,
+        shellCommand: String
+    ) async throws -> (exitCode: Int32, stdout: Data, stderr: String) {
+        do {
+            return try await runGuestCommand(container: container, shellCommand: shellCommand)
+        } catch let failure as GuestExecLaunchFailure {
+            throw ClientArchiveError.operationFailed(message: failure.message)
+        }
+    }
+
+    /// Run `shellCommand` with `/bin/sh -c` as root in the running container
+    /// and collect its exit code, stdout, and stderr (capped by `drainCapped`).
+    private func runGuestCommand(
+        container: ContainerSnapshot,
+        shellCommand: String
+    ) async throws -> (exitCode: Int32, stdout: Data, stderr: String) {
+        var processConfig = container.configuration.initProcess
+        processConfig.executable = "/bin/sh"
+        processConfig.arguments = ["-c", shellCommand]
+        processConfig.terminal = false
+        processConfig.workingDirectory = "/"
+        processConfig.user = .id(uid: 0, gid: 0)
+
+        guard let pipes = StdioPipes.make([.stdout, .stderr]) else {
+            throw ClientArchiveError.operationFailed(message: "Failed to create stdio pipes")
+        }
+
+        let process: ClientProcess
+        do {
+            process = try await pipes.withHandoff(preparing: { _ = try JSONEncoder().encode(processConfig) }) { stdio in
+                try await ContainerClient().createProcess(
+                    containerId: container.id,
+                    processId: UUID().uuidString.lowercased(),
+                    configuration: processConfig,
+                    stdio: stdio
+                )
+            }
+        } catch {
+            throw GuestExecLaunchFailure(message: "Failed to exec into running container: \(error.localizedDescription)")
+        }
+        do {
+            try await process.start()
+        } catch {
+            pipes.closeAfterHandoff()
+            throw GuestExecLaunchFailure(message: "Failed to exec into running container: \(error.localizedDescription)")
+        }
+
+        let stdoutReader = pipes.stdout!.read
+        let stdoutTask = Task.detached { () -> Data in
+            defer { try? stdoutReader.close() }
+            var collected = Data()
+            while let chunk = try? stdoutReader.read(upToCount: 1 << 16), !chunk.isEmpty {
+                collected.append(chunk)
+            }
+            return collected
+        }
+        let stderrTask = Self.drainCapped(pipes.stderr!.read)
+
+        let exitCode: Int32
+        do {
+            exitCode = try await process.wait()
+        } catch {
+            throw ClientArchiveError.operationFailed(message: "Failed waiting for exec in running container: \(error.localizedDescription)")
+        }
+        let stdout = await stdoutTask.value
+        let stderr =
+            String(data: await stderrTask.value, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (exitCode, stdout, stderr)
+    }
+
+    /// Stat a path inside the running container's mount namespace.
+    private func probeGuestPath(container: ContainerSnapshot, path: String) async throws -> GuestPathProbe {
+        let result: (exitCode: Int32, stdout: Data, stderr: String)
+        do {
+            result = try await runGuestCommand(container: container, shellCommand: guestStatScript(path: path))
+        } catch is GuestExecLaunchFailure {
+            // The exec could not start (an image without /bin/sh fails here
+            // rather than with exit 127): the path cannot be shown to exist.
+            throw ClientArchiveError.pathNotFound(path: path)
+        }
+        let (exitCode, stdout, stderr) = result
+        switch guestProbeStatus(exitCode: exitCode) {
+        case .missing:
+            throw ClientArchiveError.pathNotFound(path: path)
+        case .failed:
+            let detail = stderr.isEmpty ? "" : ": \(stderr)"
+            throw ClientArchiveError.operationFailed(message: "guest stat of \(path) failed (exit \(exitCode))\(detail)")
+        case .found:
+            guard let text = String(data: stdout, encoding: .utf8), let probe = parseGuestStat(text) else {
+                throw ClientArchiveError.operationFailed(message: "unparseable guest stat output for \(path)")
+            }
+            return probe
+        }
+    }
+
+    /// The Docker path stat for a guest probe, in the shape the rootfs reader
+    /// reports.
+    private func pathStat(from probe: GuestPathProbe, path: String) -> PathStat {
+        PathStat(
+            name: (path as NSString).lastPathComponent,
+            size: Int64(probe.size),
+            mode: goFileMode(posixMode: probe.rawMode),
+            mtime: dockerPathStatTimestamp(Date(timeIntervalSince1970: TimeInterval(probe.mtime))),
+            linkTarget: probe.linkTarget
+        )
+    }
+
+    /// Serve HEAD /containers/{id}/archive through a guest exec, for paths the
+    /// rootfs reader cannot see.
+    private func statPathViaGuestShell(container: ContainerSnapshot, path: String) async throws -> PathStat {
+        let probe = try await probeGuestPath(container: container, path: path)
+        return pathStat(from: probe, path: path)
+    }
+
+    /// Serve GET /containers/{id}/archive through a guest exec, for paths the
+    /// rootfs reader cannot see (volume and bind mounts).
+    private func getArchiveViaGuestShell(container: ContainerSnapshot, path: String) async throws -> (tarData: Data, stat: PathStat) {
+        let probe = try await probeGuestPath(container: container, path: path)
+        let stat = pathStat(from: probe, path: path)
+        let kind = guestReadKind(rawMode: probe.rawMode)
+
+        if kind == .directory {
+            let (exitCode, stdout, stderr) = try await runGuestCommandOrFail(
+                container: container,
+                shellCommand: guestDirectoryArchiveCommand(path: path))
+            if exitCode == 42 {
+                throw ClientArchiveError.operationFailed(
+                    message: "cannot archive mounted directory \(path): no tar binary in the container image")
+            }
+            guard exitCode == 0 else {
+                let detail = stderr.isEmpty ? "" : ": \(stderr)"
+                throw ClientArchiveError.operationFailed(message: "guest tar of \(path) failed (exit \(exitCode))\(detail)")
+            }
+            return (tarData: stdout, stat: stat)
+        }
+
+        // Single file or symlink: one tar entry named after the basename,
+        // mirroring the rootfs reader's single-entry output.
+        let tarPath = FileManager.default.temporaryDirectory.appendingPathComponent("guest-archive-\(UUID().uuidString).tar")
+        defer { try? FileManager.default.removeItem(at: tarPath) }
+
+        let writer = try ArchiveWriter(format: .paxRestricted, filter: .none, file: tarPath)
+        let entry = WriteEntry(writer)
+        entry.path = (path as NSString).lastPathComponent
+        entry.permissions = UInt16(probe.rawMode & 0o7777)
+        entry.owner = probe.uid
+        entry.group = probe.gid
+        entry.modificationDate = Date(timeIntervalSince1970: TimeInterval(probe.mtime))
+        switch kind {
+        case .symlink:
+            entry.fileType = .symbolicLink
+            entry.symlinkTarget = probe.linkTarget
+            try writer.writeEntry(entry: entry, data: nil as UnsafeRawBufferPointer?)
+        case .special(let fileType):
+            entry.fileType = fileType
+            entry.size = 0
+            try writer.writeEntry(entry: entry, data: nil as UnsafeRawBufferPointer?)
+        case .regular, .directory:
+            entry.fileType = .regular
+            let (exitCode, stdout, stderr) = try await runGuestCommandOrFail(container: container, shellCommand: guestRegularFileReadCommand(path: path, size: probe.size))
+            guard exitCode == 0 else {
+                let detail = stderr.isEmpty ? "" : ": \(stderr)"
+                throw ClientArchiveError.operationFailed(message: "guest read of \(path) failed (exit \(exitCode))\(detail)")
+            }
+            entry.size = Int64(stdout.count)
+            try writer.writeEntry(entry: entry, data: stdout)
+        }
+        try writer.finishEncoding()
+        let tarData = try Data(contentsOf: tarPath)
+        return (tarData: tarData, stat: stat)
     }
 
     /// Fallback PUT using full read-modify-write approach
@@ -1454,7 +1875,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
     ) throws {
         let archiveReader = try ArchiveReader(
             format: .paxRestricted,
-            filter: .none,
+            filter: ArchiveUtility.compressionFilter(of: tarPath),
             file: tarPath
         )
 
@@ -1476,7 +1897,9 @@ struct ClientArchiveService: ClientArchiveProtocol {
                     message: "Refusing to overwrite \(existingIsDirectory ? "directory" : "non-directory") at \(fullPath)"
                 )
             }
-        }
+        }  // A corrupt or truncated stream ends the iteration without throwing:
+        // refuse it before the rootfs is rebuilt from a partial archive.
+        try Self.throwIfCorrupt(archiveReader)
     }
 
     /// Extract a path from the ext4 filesystem to a local directory.

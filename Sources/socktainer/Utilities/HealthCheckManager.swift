@@ -144,7 +144,8 @@ actor HealthCheckManager {
         let intervalNs = max(configIntervalNs, intervalFloorNs)
         let configTimeoutNs = config.Timeout.map { UInt64(max($0, 0)) } ?? Self.defaultTimeoutNs
         let timeoutNs = max(configTimeoutNs, Self.minimumTimeoutNs)
-        let maxRetries = config.Retries ?? Self.defaultRetries
+        // Docker treats retries <= 0 as the default (moby: `if retries <= 0`).
+        let maxRetries = config.Retries.flatMap { $0 > 0 ? $0 : nil } ?? Self.defaultRetries
 
         let configStartIntervalNs = config.StartInterval.map { UInt64(max($0, 0)) } ?? 0
         let startIntervalNs = max(configStartIntervalNs > 0 ? configStartIntervalNs : Self.defaultStartIntervalNs, intervalFloorNs)
@@ -241,9 +242,10 @@ actor HealthCheckManager {
         let value = Mutex<Int32>(1)
     }
 
-    /// Containers with a probe still running. A timed-out probe's kill can fail
-    /// (apple/container#1941), so a later probe for that container fails at once rather
-    /// than start another process beside it, until the first one exits.
+    /// Containers with a probe still running. A timed-out probe can outlive its kill (it
+    /// may ignore SIGTERM, or the kill may not return within `probeKillTimeout`), so a
+    /// later probe for that container fails at once rather than start another process
+    /// beside it, until the first one exits.
     final class ProbesInFlight: Sendable {
         private let ids = Mutex<Set<String>>([])
         func begin(_ id: String) -> Bool { ids.withLock { $0.insert(id).inserted } }

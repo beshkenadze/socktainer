@@ -257,10 +257,10 @@ struct ContainerListAgeTests {
 /// Compose reads this to decide what needs starting, and a service that never ran looked like one
 /// that had already finished.
 @Suite("ContainerListRoute — created containers")
-struct ContainerListCreatedStateTests {
+struct ContainerListStateFidelityTests {
     @Test("a container that never ran lists as created, not exited")
     func neverStartedListsAsCreated() async throws {
-        let snapshot = makeSnapshot(id: "never-started", status: .stopped, startedDate: nil)
+        let snapshot = makeSnapshot(id: "list-state-never-started", status: .stopped, startedDate: nil)
         // An exit code recorded under this id would still not make it exited: it never ran.
         await ContainerExitCodeStore.shared.remove(id: snapshot.id)
 

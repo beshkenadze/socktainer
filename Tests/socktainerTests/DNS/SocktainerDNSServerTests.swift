@@ -134,6 +134,60 @@ struct SocktainerDNSServerTests {
         #expect(SocktainerDNSServer().start(preferredPort: port, maxAttempts: 1) == nil)
     }
 
+    // Regression: start() used to probe the port, return it, and bind on the server thread later, so another socket
+    // could take the port in between and the server never listened.
+    @Test("start() holds the port when it returns")
+    func startHoldsPortOnReturn() throws {
+        let server = SocktainerDNSServer()
+        guard let port = server.start(preferredPort: 19910, maxAttempts: 5) else {
+            Issue.record("Could not bind DNS server port")
+            return
+        }
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        try #require(fd >= 0)
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(port).bigEndian
+        addr.sin_addr.s_addr = INADDR_ANY
+        let stolen = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        #expect(!stolen, "port \(port) was free after start() returned it")
+        server.register(hostname: "probe", ip: "10.0.0.5")
+        #expect(dnsResponseTail(type: 1, names: ["probe"], port: port)?.ip == "10.0.0.5")
+    }
+
+    // Regression: with probe-then-bind, concurrent start() calls on one range could each probe the same free port and
+    // both return it; only one server then listened. SocktainerDNSServer has no stop, so every server started here
+    // keeps its socket and thread until the test process exits; five rounds keep that to 40, and still failed the old
+    // code on every run. Each round's range has room for 4x its servers, so ports held by other processes don't fail it.
+    @Test("Concurrent start() calls on one port range get distinct ports")
+    func concurrentStartsGetDistinctPorts() {
+        let servers = 8
+        let range = servers * 4
+        for round in 0..<5 {
+            let preferredPort = 29000 + round * range
+            let results = LockedPorts()
+            DispatchQueue.concurrentPerform(iterations: servers) { _ in
+                results.append(SocktainerDNSServer().start(preferredPort: preferredPort, maxAttempts: range))
+            }
+            let bound = results.ports.compactMap { $0 }
+            #expect(bound.count == servers, "round \(round): a start() call found no port")
+            #expect(Set(bound).count == bound.count, "round \(round): start() handed out a port twice: \(bound.sorted())")
+        }
+    }
+
+    private final class LockedPorts: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _ports: [Int?] = []
+        var ports: [Int?] { lock.withLock { _ports } }
+        func append(_ port: Int?) { lock.withLock { _ports.append(port) } }
+    }
+
     // MARK: - Multiple entries
 
     @Test("Multiple hostnames can coexist independently")
@@ -161,6 +215,51 @@ struct SocktainerDNSServerTests {
 // MARK: - DNS query behaviour
 
 /// Sends a minimal DNS query (one question per `names` entry) via UDP and returns the RCODE.
+/// Starts a stub upstream on loopback that answers every query with RCODE=5 (REFUSED), a code
+/// neither a real resolver nor the local fast path would return, and returns its port.
+///
+/// The worker thread owns the socket: it closes it when `recvfrom` times out (2 s without a
+/// query), so the fd is never closed while the worker can still use it, and can't be reused
+/// by a parallel test's socket underneath it.
+private func startRefusingUpstreamStub() throws -> Int {
+    let stub = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    try #require(stub >= 0)
+    var handedOff = false
+    defer { if !handedOff { Darwin.close(stub) } }
+    var tv = timeval(tv_sec: 2, tv_usec: 0)
+    setsockopt(stub, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let bound = withUnsafeMutablePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(stub, $0, len) == 0 && getsockname(stub, $0, &len) == 0 }
+    }
+    try #require(bound)
+    let stubPort = Int(UInt16(bigEndian: addr.sin_port))
+    let stubThread = Thread {
+        defer { Darwin.close(stub) }
+        var buf = [UInt8](repeating: 0, count: 512)
+        var from = sockaddr_in()
+        var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        while true {
+            let n = withUnsafeMutablePointer(to: &from) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(stub, &buf, buf.count, 0, $0, &fromLen) }
+            }
+            guard n >= 12 else { return }
+            buf[2] |= 0x80  // QR=1
+            buf[3] = (buf[3] & 0xF0) | 0x05  // RCODE=5
+            _ = withUnsafePointer(to: &from) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(stub, buf, n, 0, $0, fromLen) }
+            }
+        }
+    }
+    handedOff = true
+    stubThread.start()
+    return stubPort
+}
+
 private func dnsRcode(type: UInt16, names: [String], port: Int) -> UInt8? {
     guard
         let response = sendDnsQuery(makeDnsQuery(names: names, type: type, edns0: false), port: port),
@@ -333,40 +432,7 @@ struct SocktainerDNSQueryTests {
 
     @Test("Multi-label query is forwarded to the configured upstream, not 1.1.1.1 (#410)")
     func multiLabelQueryForwardsToConfiguredUpstream() async throws {
-        // Stub upstream on loopback: answers every query with RCODE=5 (REFUSED), a code
-        // neither 1.1.1.1 nor the local fast path would return for this name.
-        let stub = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        try #require(stub >= 0)
-        defer { Darwin.close(stub) }
-        var tv = timeval(tv_sec: 2, tv_usec: 0)  // lets the stub thread exit after the test
-        setsockopt(stub, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let bound = withUnsafeMutablePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(stub, $0, len) == 0 && getsockname(stub, $0, &len) == 0 }
-        }
-        try #require(bound)
-        let stubPort = Int(UInt16(bigEndian: addr.sin_port))
-        let stubThread = Thread {
-            var buf = [UInt8](repeating: 0, count: 512)
-            var from = sockaddr_in()
-            var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            while true {
-                let n = withUnsafeMutablePointer(to: &from) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(stub, &buf, buf.count, 0, $0, &fromLen) }
-                }
-                guard n >= 12 else { return }
-                buf[2] |= 0x80  // QR=1
-                buf[3] = (buf[3] & 0xF0) | 0x05  // RCODE=5
-                _ = withUnsafePointer(to: &from) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(stub, buf, n, 0, $0, fromLen) }
-                }
-            }
-        }
-        stubThread.start()
+        let stubPort = try startRefusingUpstreamStub()
 
         let server = SocktainerDNSServer()
         server.upstreamHost = "127.0.0.1"
@@ -377,6 +443,81 @@ struct SocktainerDNSQueryTests {
         }
         let rcode = try await blockingTestIO({ dnsRcode(type: 1, names: ["host.internal.example"], port: port) })
         #expect(rcode == 5, "multi-label name must be answered by the configured upstream")
+    }
+
+    @Test("AAAA for a registered dotted name is NODATA only where its A record resolves (#579)")
+    func aaaaForOutOfScopeDottedNameIsForwarded() throws {
+        let stubPort = try startRefusingUpstreamStub()
+
+        let server = SocktainerDNSServer()
+        server.upstreamHost = "127.0.0.1"
+        server.upstreamPort = stubPort
+        guard let port = server.start(preferredPort: 19920, maxAttempts: 5) else {
+            Issue.record("Could not bind DNS server port")
+            return
+        }
+        // The test client sends from 127.0.0.1: one name is on its network, one isn't.
+        server.register(hostname: "api.reachable.test", ips: ["127.0.0.9/8"])
+        server.register(hostname: "api.elsewhere.test", ips: ["192.168.10.5/24"])
+
+        #expect(dnsRcode(type: 28, names: ["api.reachable.test"], port: port) == 0, "in scope: local NODATA")
+        #expect(
+            dnsRcode(type: 28, names: ["api.elsewhere.test"], port: port) == 5,
+            "out of scope: forwarded like its A query, so the public name can still resolve")
+    }
+
+    @Test("setUpstream updates host and port as one pair")
+    func setUpstreamIsAtomicPair() {
+        let server = SocktainerDNSServer()
+        server.setUpstream(host: "10.1.2.3", port: 5353)
+        let snapshot = server.upstreamSnapshot()
+        #expect(snapshot.host == "10.1.2.3")
+        #expect(snapshot.port == 5353)
+        #expect(server.upstreamHost == "10.1.2.3")
+        #expect(server.upstreamPort == 5353)
+    }
+
+    @Test("Concurrent setUpstream never exposes a mixed host/port pair")
+    func setUpstreamConcurrentSnapshotsAreConsistent() {
+        let server = SocktainerDNSServer()
+        let pairA = (host: "10.0.0.1", port: 1111)
+        let pairB = (host: "10.0.0.2", port: 2222)
+        server.setUpstream(host: pairA.host, port: pairA.port)
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _mixed = 0
+            func recordMixed() { lock.withLock { _mixed += 1 } }
+            var mixed: Int { lock.withLock { _mixed } }
+        }
+        let counter = Counter()
+        // Even iterations write alternating pairs; odd iterations read and check the snapshot.
+        DispatchQueue.concurrentPerform(iterations: 20_000) { i in
+            if i.isMultiple(of: 2) {
+                let pair = (i / 2).isMultiple(of: 2) ? pairA : pairB
+                server.setUpstream(host: pair.host, port: pair.port)
+            } else {
+                let snapshot = server.upstreamSnapshot()
+                let consistent =
+                    (snapshot.host == pairA.host && snapshot.port == pairA.port)
+                    || (snapshot.host == pairB.host && snapshot.port == pairB.port)
+                if !consistent { counter.recordMixed() }
+            }
+        }
+        #expect(counter.mixed == 0, "every snapshot must be one complete pair")
+    }
+
+    @Test("Upstream that points back at the server answers SERVFAIL instead of looping")
+    func selfReferencingUpstreamAnswersServfail() throws {
+        let server = SocktainerDNSServer()
+        guard let port = server.start(preferredPort: 19790, maxAttempts: 5) else {
+            Issue.record("Could not bind DNS server port")
+            return
+        }
+        // Simulates a host address that starts matching the upstream after startup.
+        server.upstreamHost = "127.0.0.1"
+        server.upstreamPort = port
+        let rcode = dnsRcode(type: 1, names: ["host.internal.example"], port: port)
+        #expect(rcode == 2, "a self-referencing upstream must be answered SERVFAIL, not forwarded")
     }
 
     @Test("Query with QDCOUNT > 1 returns FORMERR (RCODE 1)")
@@ -463,6 +604,47 @@ struct SocktainerDNSMultiHomedTests {
         #expect(server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == [192, 168, 10, 5])
     }
 
+    @Test("Two containers sharing a name on one network: the newest answers, the other survives its removal (#579)")
+    func sharedNameOnOneNetworkKeepsBothOwners() {
+        let server = SocktainerDNSServer()
+        // Compose replicas: both carry the service name on the project network.
+        server.register(hostname: "web", ips: ["192.168.10.5/24"], owner: "192.168.10.5")
+        server.register(hostname: "web", ips: ["192.168.10.6/24"], owner: "192.168.10.6")
+        #expect(server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == [192, 168, 10, 6])
+
+        server.unregisterIfOwned(hostname: "web", expectedIP: "192.168.10.6")
+        #expect(
+            server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == [192, 168, 10, 5],
+            "the remaining replica still answers")
+
+        server.unregisterIfOwned(hostname: "web", expectedIP: "192.168.10.5")
+        #expect(server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == nil)
+    }
+
+    @Test("A container re-registering with a new address replaces its own old entry")
+    func reregistrationWithNewAddressReplacesOwnEntry() {
+        let server = SocktainerDNSServer()
+        server.register(hostname: "web", ips: ["192.168.10.5/24"], owner: "192.168.10.5", container: "web-1")
+        server.register(hostname: "web", ips: ["192.168.10.6/24"], owner: "192.168.10.6", container: "web-2")
+        // web-1 restarts with a fresh lease, without being unregistered first.
+        server.register(hostname: "web", ips: ["192.168.10.7/24"], owner: "192.168.10.7", container: "web-1")
+        server.unregisterIfOwned(hostname: "web", expectedIP: "192.168.10.7")
+        #expect(
+            server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == [192, 168, 10, 6],
+            "web-1's pre-restart address must not resurface")
+    }
+
+    @Test("A container re-registering on a subnet replaces only its own entry there")
+    func reregistrationReplacesOnlyOwnEntry() {
+        let server = SocktainerDNSServer()
+        server.register(hostname: "web", ips: ["192.168.10.5/24"], owner: "192.168.10.5")
+        server.register(hostname: "web", ips: ["192.168.10.6/24"], owner: "192.168.10.6")
+        server.register(hostname: "web", ips: ["192.168.10.5/24"], owner: "192.168.10.5")
+        #expect(server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == [192, 168, 10, 5], "re-registered last, so newest")
+        server.unregisterIfOwned(hostname: "web", expectedIP: "192.168.10.5")
+        #expect(server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == [192, 168, 10, 6])
+    }
+
     @Test("Registering a second network for a hostname does not evict the first")
     func registeringSecondNetworkKeepsFirst() {
         let server = SocktainerDNSServer()
@@ -483,13 +665,38 @@ struct SocktainerDNSMultiHomedTests {
         #expect(server.lookupAddress("web", clientIP: [192, 168, 20, 42]) == [192, 168, 20, 7], "netB's entry must be untouched")
     }
 
-    @Test("Falls back to the first-registered address when no subnet matches")
-    func fallsBackToFirstRegisteredAddressWhenNoSubnetMatches() {
+    @Test("Doesn't answer a client whose network shares nothing with the name's networks (#579)")
+    func noAnswerWhenNoSubnetIsReachable() {
         let server = SocktainerDNSServer()
         server.register(hostname: "web", ips: ["192.168.10.5/24", "192.168.20.7/24"])
 
-        #expect(server.lookupAddress("web", clientIP: [10, 0, 0, 1]) == [192, 168, 10, 5])
+        #expect(server.lookupAddress("web", clientIP: [10, 0, 0, 1]) == nil)
         #expect(server.listEntries()["web"] == "192.168.10.5")
+    }
+
+    @Test("Answers from a network that a container on the client's network is also on")
+    func answersFromNetworkSharedWithClientsNetwork() {
+        let server = SocktainerDNSServer()
+        // "client" is on 30 and 20; "web" is on 10 and 20. A query relayed from 30 gets web's 20 address.
+        server.register(hostname: "client", ips: ["192.168.30.4/24", "192.168.20.4/24"])
+        server.register(hostname: "web", ips: ["192.168.10.5/24", "192.168.20.7/24"])
+
+        #expect(server.lookupAddress("web", clientIP: [192, 168, 30, 2]) == [192, 168, 20, 7])
+    }
+
+    @Test("A bare-IP registration still answers any client")
+    func bareIPAnswersAnyClient() {
+        let server = SocktainerDNSServer()
+        server.register(hostname: "legacy", ip: "192.168.10.5")
+        #expect(server.lookupAddress("legacy", clientIP: [10, 0, 0, 1]) == [192, 168, 10, 5])
+    }
+
+    @Test("An explicit owner lets unregisterIfOwned remove a name registered on only some networks")
+    func explicitOwnerRemovesPartialRegistration() {
+        let server = SocktainerDNSServer()
+        server.register(hostname: "db", ips: ["192.168.20.7/24"], owner: "192.168.10.5/24")
+        server.unregisterIfOwned(hostname: "db", expectedIP: "192.168.10.5")
+        #expect(server.listEntries()["db"] == nil)
     }
 
     @Test("unregisterIfOwned with the first address removes every address of that container")
@@ -508,7 +715,7 @@ struct SocktainerDNSMultiHomedTests {
         server.unregisterIfOwned(hostname: "web", expectedIP: "192.168.10.5")
 
         #expect(server.listEntries()["web"] == "192.168.20.7")
-        #expect(server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == [192, 168, 20, 7])
+        #expect(server.lookupAddress("web", clientIP: [192, 168, 20, 99]) == [192, 168, 20, 7])
     }
 
     // The test client always sends from 127.0.0.1. The loopback entry is registered first

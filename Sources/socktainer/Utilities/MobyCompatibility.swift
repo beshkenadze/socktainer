@@ -48,10 +48,12 @@ public enum MobyContainerStatus {
     /// different answers, and conflating them is what made a crashed service
     /// claim a clean exit after a daemon restart (issue #20).
     public static func exitCode(for container: ContainerSnapshot) async -> Int32 {
-        let hexId = DockerContainerID.hexId(for: container)
-        let nativeCode = await ContainerExitCodeStore.shared.get(id: container.id)
-        let hexCode = await ContainerExitCodeStore.shared.get(id: hexId)
-        return nativeCode ?? hexCode ?? ContainerExitCodeStore.unknownExitCode
+        await recordedExitCode(for: container) ?? ContainerExitCodeStore.unknownExitCode
+    }
+
+    static func recordedExitCode(for container: ContainerSnapshot) async -> Int32? {
+        if let code = await ContainerExitCodeStore.shared.get(id: container.id) { return code }
+        return await ContainerExitCodeStore.shared.get(id: DockerContainerID.hexId(for: container))
     }
 
     /// When the container finished, when any daemon lifetime observed it — the
@@ -121,6 +123,8 @@ extension RuntimeStatus {
 }
 
 extension ContainerSnapshot {
+    var hasNeverStarted: Bool { mobyStateString == "created" }
+
     /// The Docker state for this container: `MobyContainerStatus.state(for:)`, at the call site.
     public var mobyStateString: String {
         MobyContainerStatus.state(for: self)

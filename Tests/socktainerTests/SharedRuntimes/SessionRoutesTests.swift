@@ -80,7 +80,7 @@ import VaporTesting
         try await H.withApp { app, _ in
             let id = try await H.createSession(app, name: "srv")
             for action in ["connect", "disconnect"] {
-                for (container, expected) in [(id, HTTPStatus.conflict), ("srv", .conflict), ("somebody-else", .ok)] {
+                for (container, expected) in [(id, HTTPStatus.conflict), ("srv", .conflict), ("somebody-else", .notFound)] {
                     try await app.testing().test(
                         .POST, "/networks/default/\(action)",
                         beforeRequest: { req in

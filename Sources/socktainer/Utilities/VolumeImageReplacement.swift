@@ -47,24 +47,16 @@ enum VolumeImageReplacement {
     }
 
     private static func journalConfig(imagePath: String, imageSize: UInt64) throws -> EXT4.JournalConfig? {
-        let sb = try EXT4.EXT4Reader(blockDevice: FilePath(imagePath)).superBlock
-        guard sb.featureCompat & 0x4 != 0 else { return nil }  // EXT4_FEATURE_COMPAT_HAS_JOURNAL
+        let reader = try EXT4.EXT4Reader(blockDevice: FilePath(imagePath))
+        guard let journal = reader.journalConfig else { return nil }
 
-        // The last two words of the internal journal inode backup hold i_size_high and i_size_low.
-        let bytes = UInt64(sb.journalBlocks.15) << 32 | UInt64(sb.journalBlocks.16)
+        let sb = reader.superBlock
         guard sb.journalDev == 0, sb.journalInum == 8, sb.journalBackupType == 1,
-            bytes > 0, bytes < imageSize, bytes.isMultiple(of: 4096)
+            let bytes = journal.size, bytes > 0, bytes < imageSize, bytes.isMultiple(of: 4096)
         else {
             throw Refused(reason: "cannot preserve the ext4 journal of \(imagePath)")
         }
-        let mode: EXT4.JournalConfig.JournalMode? =
-            switch sb.defaultMountOpts & 0x60 {
-            case 0x20: .journal
-            case 0x40: .ordered
-            case 0x60: .writeback
-            default: nil
-            }
-        return EXT4.JournalConfig(size: bytes, defaultMode: mode)
+        return journal
     }
 
     private static func requireReplaceable(_ imagePath: String) throws {
