@@ -242,8 +242,6 @@ final class SocktainerDNSServer: @unchecked Sendable {
             log.error("[dns] socket() failed: \(String(cString: strerror(errno)))")
             return nil
         }
-        var yes: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)

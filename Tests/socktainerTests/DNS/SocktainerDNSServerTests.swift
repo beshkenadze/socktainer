@@ -144,6 +144,50 @@ struct SocktainerDNSServerTests {
         }
     }
 
+    @Test("start() skips a port held by a reusable loopback socket")
+    func startSkipsReusableLoopbackSocket() throws {
+        func bindPort(_ fd: Int32, address: UInt32, port: UInt16) -> Bool {
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr.s_addr = address.bigEndian
+            return withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                }
+            }
+        }
+
+        // Ask the kernel for an unused port, and check its successor before using the pair.
+        for _ in 0..<20 {
+            let blocker = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            try #require(blocker >= 0)
+            defer { Darwin.close(blocker) }
+            var reuse: Int32 = 1
+            try #require(setsockopt(blocker, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size)) == 0)
+            try #require(bindPort(blocker, address: UInt32(INADDR_LOOPBACK), port: 0))
+            var addr = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let named = withUnsafeMutablePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(blocker, $0, &length) }
+            }
+            try #require(named == 0)
+            let port = UInt16(bigEndian: addr.sin_port)
+            guard port < UInt16.max else { continue }
+            let probe = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            try #require(probe >= 0)
+            let nextPortAvailable = bindPort(probe, address: UInt32(INADDR_ANY), port: port + 1)
+            Darwin.close(probe)
+            guard nextPortAvailable else { continue }
+
+            let server = SocktainerDNSServer()
+            #expect(server.start(preferredPort: Int(port), maxAttempts: 2) == Int(port) + 1)
+            return
+        }
+        Issue.record("could not reserve an available adjacent UDP port pair")
+    }
+
     // Regression: start() used to probe the port, return it, and bind on the server thread later, so another socket
     // could take the port in between and the server never listened.
     @Test("start() holds the port when it returns")
