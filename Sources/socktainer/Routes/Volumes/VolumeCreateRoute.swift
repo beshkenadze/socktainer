@@ -1,4 +1,5 @@
 import ContainerResource
+import ContainerizationError
 import Vapor
 
 /// Route collection for the Docker `POST /volumes/create` endpoint.
@@ -8,6 +9,13 @@ struct VolumeCreateRoute: RouteCollection {
     /// Registers the `POST /volumes/create` route on the given builder.
     func boot(routes: RoutesBuilder) throws {
         try routes.registerVersionedRoute(.POST, pattern: "/volumes/create", use: self.handler)
+    }
+
+    static func nameConflict(_ error: Error, name: String) -> Abort? {
+        guard let conflict = error as? ContainerizationError, conflict.code == .exists,
+            conflict.message.hasPrefix("volume '\(name)' already exists as '")
+        else { return nil }
+        return Abort(.conflict, reason: conflict.message)
     }
 
     /// Creates a volume, returning the existing volume when one with the same
@@ -56,6 +64,10 @@ struct VolumeCreateRoute: RouteCollection {
             volume = try await client.create(request: restRequest)
             created = true
         } catch {
+            // A differently spelled owner cannot be inspected under the requested name.
+            if let conflict = Self.nameConflict(error, name: resolvedName) {
+                throw conflict
+            }
             // Docker's `volume create` is idempotent: creating a volume that
             // already exists returns the existing one rather than erroring.
             // socktainer's create throws "already exists", which breaks tools
