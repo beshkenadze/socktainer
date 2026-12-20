@@ -1045,8 +1045,7 @@ extension ContainerCreateRoute {
 
     /// Merges the request's Entrypoint and Cmd with the image's, like moby's `merge`
     /// (daemon/commit.go) and the `[""]` reset in daemon/create.go:
-    /// - an omitted Cmd inherits the image Cmd only when Entrypoint is omitted;
-    ///   an empty Cmd inherits it when Entrypoint is omitted or empty;
+    /// - an omitted or empty Cmd inherits the image Cmd when Entrypoint is omitted or empty;
     /// - the image Entrypoint is used only when the request's Entrypoint is nil;
     ///   an explicit `[]` keeps it empty;
     /// - `Entrypoint: [""]` (`docker run --entrypoint ""`) counts as set while merging,
@@ -1059,7 +1058,7 @@ extension ContainerCreateRoute {
     ) -> [String] {
         var entrypoint = requestEntrypoint ?? imageEntrypoint ?? []
         var cmd = requestCmd ?? []
-        if cmd.isEmpty && (requestEntrypoint == nil || (requestEntrypoint == [] && requestCmd != nil)) {
+        if (requestEntrypoint ?? []).isEmpty && cmd.isEmpty {
             cmd = imageCmd ?? []
         }
         if entrypoint == [""] {

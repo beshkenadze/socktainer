@@ -506,9 +506,9 @@ struct ResolveCommandLineTests {
         #expect(resolve(entrypoint: ["/bin/sh"], cmd: nil) == ["/bin/sh"])
     }
 
-    @Test("An empty request Entrypoint clears image defaults when Cmd is omitted")
-    func emptyEntrypointClearsImageDefaults() {
-        #expect(resolve(entrypoint: [], cmd: nil).isEmpty)
+    @Test("An empty request Entrypoint clears the image Entrypoint but keeps its Cmd")
+    func emptyEntrypointKeepsImageCmd() {
+        #expect(resolve(entrypoint: [], cmd: nil) == ["/bin/bash"])
     }
 
     @Test("Entrypoint [\"\"] clears the entrypoint and does not run the image Cmd")
