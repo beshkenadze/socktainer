@@ -108,6 +108,7 @@ enum ContainerRestartRecovery {
                 if container.status == .running {
                     try await store.recordObservedRunning(id: hexId)
                     await ContainerExitCodeStore.shared.remove(id: container.id)
+                    await ContainerExitCodeStore.shared.remove(id: hexId)
                     let generation = await ContainerRestartState.shared.currentGeneration(id: container.id)
                     let codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
                     let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)

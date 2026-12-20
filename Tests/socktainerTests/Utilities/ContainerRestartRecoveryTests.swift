@@ -137,6 +137,23 @@ struct ContainerRestartRecoveryTests {
         #expect(await client.startCount == 0)
     }
 
+    @Test("Adopting a running container clears its previous Docker-ID exit code")
+    func adoptionClearsStaleDockerIDExit() async throws {
+        let snapshot = try recoverySnapshot(policy: "no", status: .running)
+        let id = DockerContainerID.hexId(for: snapshot)
+        let exits = ContainerExitCodeStore.shared
+        await exits.set(id: id, code: 7)
+
+        let report = await recover(client: RecoveryClient(snapshot: snapshot), store: RestartPolicyOverrideStore(), waitForExit: { _ in 23 })
+        for task in report.waitTasks { await task.value }
+
+        #expect(report.adopted == [id])
+        #expect(await exits.get(id: id) == nil)
+        #expect(await exits.get(id: snapshot.id) == 23)
+        await exits.remove(id: id)
+        await cleanUpRecovery(snapshot)
+    }
+
     @Test("Running containers are adopted without replaying start and report their real exit")
     func adoptsRunningWithoutHistoricalEvents() async throws {
         let snapshot = try recoverySnapshot(policy: "no", status: .running)
