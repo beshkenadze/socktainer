@@ -160,11 +160,16 @@ enum ContainerRestartRecovery {
                 // Intent precedes the external side effect. If the daemon dies in
                 // this interval, the next recovery will not invent a completed start.
                 await ContainerRestartState.shared.reset(id: container.id)
+                try await store.recordStartIntent(id: hexId)
+                let exits = ContainerExitCodeStore.shared
+                let previousExits = await exits.recoveryExitRecords(nativeId: container.id, hexId: hexId)
                 do {
-                    try await store.recordStartIntent(id: hexId)
                     try await client.start(id: hexId, detachKeys: nil)
                 } catch {
-                    await restoreStoppedExitCode(container: container, record: latestRecord)
+                    await exits.restoreMissing(previousExits)
+                    if previousExits.isEmpty {
+                        await restoreStoppedExitCode(container: container, record: latestRecord)
+                    }
                     throw error
                 }
                 // The start is durable evidence now: a fresh run clears the manual-stop

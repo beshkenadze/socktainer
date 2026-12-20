@@ -23,7 +23,7 @@ actor ContainerExitCodeStore {
     /// One recorded exit. `docker ps` renders "Exited (7) 3 seconds ago" from the
     /// pair: the snapshot only carries a start time, so reading that made a container
     /// that ran for hours report its whole runtime as its age.
-    private struct ExitRecord: Codable {
+    struct ExitRecord: Codable, Sendable {
         var code: Int32
         var finishedAt: Date
     }
@@ -75,7 +75,12 @@ actor ContainerExitCodeStore {
     }
 
     func set(id: String, code: Int32) {
-        records[id] = ExitRecord(code: code, finishedAt: Date())
+        set(id: id, record: ExitRecord(code: code, finishedAt: Date()))
+    }
+
+    private func set(id: String, record: ExitRecord) {
+        records[id] = record
+        let code = record.code
         persist()
         cleared.removeValue(forKey: id)
         // Resume anyone awaiting this container's exit code (e.g. the die-event observer),
@@ -89,6 +94,21 @@ actor ContainerExitCodeStore {
                 waiter.continuation.resume(returning: code)
             }
             if cancellableWaiters[id]?.isEmpty == true { cancellableWaiters.removeValue(forKey: id) }
+        }
+    }
+
+    func recoveryExitRecords(nativeId: String, hexId: String) -> [String: ExitRecord] {
+        let native = records[nativeId]
+        let hex = records[hexId]
+        guard let fallback = native ?? hex else { return [:] }
+        var result = [nativeId: native ?? fallback]
+        result[hexId] = hex ?? fallback
+        return result
+    }
+
+    func restoreMissing(_ previous: [String: ExitRecord]) {
+        for (id, record) in previous where records[id] == nil {
+            set(id: id, record: record)
         }
     }
 
