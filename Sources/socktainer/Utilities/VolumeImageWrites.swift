@@ -39,13 +39,14 @@ enum VolumeImageWrites {
 
     struct Production: Writer {
         let logger: Logger
+        let appRoot: URL
 
         func verdict(imagePath: String) -> VolumeImageEligibility.Verdict {
             VolumeImageEligibility.check(imagePath: imagePath)
         }
 
         func copyUp(_ mounts: [(source: String, destination: String)], into container: ContainerSnapshot) -> [String: VolumeCopyUp.Failure] {
-            ContainerCreateRoute.populateEmptyVolumes(mounts, for: container, logger: logger)
+            ContainerCreateRoute.populateEmptyVolumes(mounts, for: container, appRoot: appRoot, logger: logger)
         }
     }
 

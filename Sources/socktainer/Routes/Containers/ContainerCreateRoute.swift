@@ -789,7 +789,8 @@ extension ContainerCreateRoute {
                             req.logger.debug("Container created successfully with ID: \(container.id)")
                             return container
                         },
-                        writer: VolumeImageWrites.Production(logger: req.logger),
+                        writer: VolumeImageWrites.Production(
+                            logger: req.logger, appRoot: req.application.storage[AppleContainerAppSupportUrlKey.self] ?? RuntimeLocation.defaultAppRoot()),
                         logger: req.logger
                     )
                     container = created.container
@@ -980,14 +981,11 @@ extension ContainerCreateRoute {
     static func populateEmptyVolumes(
         _ candidates: [(source: String, destination: String)],
         for container: ContainerSnapshot,
+        appRoot: URL,
         logger: Logger
     ) -> [String: VolumeCopyUp.Failure] {
         guard !candidates.isEmpty else { return [:] }
-        let appSupport = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container")
-        guard
-            let rootfs = VolumeCopyUp.imageFilesystem(
-                containerId: container.id, appSupportPath: appSupport)
-        else {
+        guard let rootfs = VolumeCopyUp.imageFilesystem(containerId: container.id, appSupportPath: appRoot) else {
             let reason = "the container's image file system could not be found"
             return Dictionary(
                 candidates.map { ($0.source, VolumeCopyUp.Failure(reason: reason, verdict: VolumeImageEligibility.check(imagePath: $0.source))) },

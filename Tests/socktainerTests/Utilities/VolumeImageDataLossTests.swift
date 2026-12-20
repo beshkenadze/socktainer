@@ -21,10 +21,35 @@ import Testing
         for file in files {
             let parent = (file as NSString).deletingLastPathComponent
             if parent != "/" { try formatter.create(path: FilePath(parent), mode: EXT4.Inode.Mode(.S_IFDIR, 0o700)) }
-            try formatter.create(path: FilePath(file), mode: EXT4.Inode.Mode(.S_IFREG, 0o600), buf: InputStream(data: Data("data".utf8)))
+            let stream = InputStream(data: Data("data".utf8))
+            stream.open()
+            defer { stream.close() }
+            try formatter.create(path: FilePath(file), mode: EXT4.Inode.Mode(.S_IFREG, 0o600), buf: stream)
         }
         try formatter.close()
         return (dir, path)
+    }
+
+    @Test func copyUpUsesTheSelectedRuntimeRoot() throws {
+        let (root, source) = try image(with: ["/data/seed"])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let readerBefore = try EXT4.EXT4Reader(blockDevice: FilePath(source.path))
+        try #require(try readerBefore.readFile(at: FilePath("/data/seed")) == Data("data".utf8))
+        let (dir, destination) = try image(with: [])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let id = "test-\(UUID().uuidString)"
+        let container = try makeContainerSnapshot(nativeId: id, networks: [], labels: [:])
+        let bundle = root.appendingPathComponent("containers/\(id)")
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        let config = ["containerRootFilesystem": ["source": source.path]]
+        try JSONEncoder().encode(config).write(to: bundle.appendingPathComponent("runtime-configuration.json"))
+
+        let writer = VolumeImageWrites.Production(logger: logger, appRoot: root)
+        let failures = writer.copyUp([(source: destination.path, destination: "/data")], into: container)
+        try #require(failures.isEmpty)
+        let reader = try EXT4.EXT4Reader(blockDevice: FilePath(destination.path))
+        #expect(try reader.readFile(at: FilePath("/seed")) == Data("data".utf8))
+        #expect(!reader.exists(FilePath("/lost+found")))
     }
 
     // MARK: D-1
@@ -42,7 +67,7 @@ import Testing
         let result = try await VolumeImageWrites.create(
             volumes: [volume], mergedEnv: ["PGDATA=/var/lib/postgresql/data"],
             listContainers: { [] }, nativeCreate: { new },
-            writer: VolumeImageWrites.Production(logger: logger), logger: logger)
+            writer: VolumeImageWrites.Production(logger: logger, appRoot: dir), logger: logger)
 
         #expect(try Data(contentsOf: img) == before, "the volume's data was changed")
         #expect(result.warnings.isEmpty)
@@ -60,7 +85,7 @@ import Testing
         let result = try await VolumeImageWrites.create(
             volumes: [volume], mergedEnv: ["PGDATA=/var/lib/postgresql/data"],
             listContainers: { [] }, nativeCreate: { new },
-            writer: VolumeImageWrites.Production(logger: logger), logger: logger)
+            writer: VolumeImageWrites.Production(logger: logger, appRoot: dir), logger: logger)
 
         #expect(try Data(contentsOf: img) == before)
         #expect(result.warnings.count == 1 && result.warnings[0].contains("nocopy is set"))
@@ -80,7 +105,7 @@ import Testing
                 _ = try await VolumeImageWrites.create(
                     volumes: [volume], mergedEnv: ["PGDATA=/var/lib/postgresql/data"],
                     listContainers: { [] }, nativeCreate: { throw CancellationError() },
-                    writer: VolumeImageWrites.Production(logger: logger), logger: logger)
+                    writer: VolumeImageWrites.Production(logger: logger, appRoot: dir), logger: logger)
             }
             #expect(try Data(contentsOf: img) == before)
         }
