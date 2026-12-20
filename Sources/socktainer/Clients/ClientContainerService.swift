@@ -468,6 +468,9 @@ struct ClientContainerService: ClientContainerProtocol {
     }
 
     private func startInternal(container: ContainerSnapshot) async throws {
+        let finishStart = VolumeCopyUp.beginStart(id: container.id)
+        defer { finishStart() }
+
         // A client that attached before this start (`docker run`, `docker start -a`, attached
         // `docker compose up`) parked its pipes; boot with them so its stream gets the output.
         // Claimed before anything can fail, so every failure below reaches the waiting attach.

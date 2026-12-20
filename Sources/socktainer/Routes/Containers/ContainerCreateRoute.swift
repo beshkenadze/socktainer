@@ -1143,7 +1143,8 @@ extension ContainerCreateRoute {
         for container: ContainerSnapshot,
         logger: Logger,
         appSupport: URL = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container"),
-        listContainers: () async throws -> [ContainerSnapshot]
+        listContainers: () async throws -> [ContainerSnapshot],
+        fileContents: VolumeCopyUp.FileContents = VolumeCopyUp.ext4FileContents
     ) async {
         guard !candidates.isEmpty else { return }
         guard
@@ -1151,32 +1152,43 @@ extension ContainerCreateRoute {
                 containerId: container.id, appSupportPath: appSupport)
         else { return }
 
-        let containers: [ContainerSnapshot]
-        do {
-            containers = try await listContainers()
-        } catch {
-            logger.warning("[volume-copyup] skipping copy-up: could not list containers: \(error)")
-            return
-        }
-
-        let otherMounts = containers.filter { $0.id != container.id }.flatMap { $0.configuration.mounts }
-        let volumeNames = Set(otherMounts.compactMap(\.volumeName))
         func imagePath(_ path: String) -> String {
             URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
         }
-        let volumeSources = Set(otherMounts.filter(\.isBlock).map { imagePath($0.source) })
 
         for candidate in candidates {
-            guard !volumeNames.contains(candidate.name),
-                !volumeSources.contains(imagePath(candidate.source)),
-                VolumeCopyUp.isEmpty(volumeImagePath: candidate.source)
-            else { continue }
+            let path = imagePath(candidate.source)
+            let admission = VolumeCopyUpAdmission.shared
+            await admission.acquire(path)
+            await populateCandidate(candidate, path: path)
+            await admission.release(path)
+        }
+
+        func populateCandidate(_ candidate: (name: String, source: String, destination: String), path: String) async {
+            guard VolumeCopyUp.isEmpty(volumeImagePath: candidate.source) else { return }
+
+            func canReplace() async -> Bool {
+                do {
+                    let containers = try await listContainers()
+                    return !containers.contains { other in
+                        guard other.id != container.id,
+                            other.status != .stopped || VolumeCopyUp.isStarting(id: other.id)
+                        else { return false }
+                        return other.configuration.mounts.contains {
+                            $0.volumeName == candidate.name || ($0.isBlock && imagePath($0.source) == path)
+                        }
+                    }
+                } catch {
+                    logger.warning("[volume-copyup] skipping copy-up: could not list containers: \(error)")
+                    return false
+                }
+            }
+
+            guard await canReplace() else { return }
             do {
-                try VolumeCopyUp.populate(
-                    volumeImagePath: candidate.source,
-                    fromRootfs: rootfs.path,
-                    sourcePath: candidate.destination,
-                    logger: logger
+                try await VolumeCopyUp.populate(
+                    volumeImagePath: candidate.source, fromRootfs: rootfs.path, sourcePath: candidate.destination,
+                    logger: logger, fileContents: fileContents, canReplace: canReplace
                 )
             } catch {
                 logger.warning("[volume-copyup] \(candidate.destination) left empty: \(error)")
@@ -1475,4 +1487,28 @@ func publishAllPortBindings(
 func resolveMemoryInBytes(_ memory: Int?) -> UInt64? {
     guard let memory, memory > 0 else { return nil }
     return UInt64(memory)
+}
+
+/// Serialize copy-up for one backing image without blocking a cooperative worker.
+private actor VolumeCopyUpAdmission {
+    static let shared = VolumeCopyUpAdmission()
+    private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    func acquire(_ path: String) async {
+        if waiters[path] == nil {
+            waiters[path] = []
+            return
+        }
+        await withCheckedContinuation { waiters[path, default: []].append($0) }
+    }
+
+    func release(_ path: String) {
+        guard var pending = waiters[path], !pending.isEmpty else {
+            waiters.removeValue(forKey: path)
+            return
+        }
+        let next = pending.removeFirst()
+        waiters[path] = pending
+        next.resume()
+    }
 }

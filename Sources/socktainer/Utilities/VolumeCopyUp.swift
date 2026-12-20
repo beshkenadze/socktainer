@@ -2,6 +2,7 @@ import ContainerizationArchive
 import ContainerizationEXT4
 import Foundation
 import Logging
+import Synchronization
 import SystemPackage
 
 /// Docker's copy-up: a named volume mounted over a path that exists in the image
@@ -12,6 +13,26 @@ import SystemPackage
 /// instead, which is why an image like Postgres cannot initialise its own data
 /// directory on a new volume.
 enum VolumeCopyUp {
+    // Apple still reports a stopped snapshot while it bootstraps the VM.
+    private static let startsInFlight = Mutex<[String: Int]>([:])
+
+    static func beginStart(id: String) -> () -> Void {
+        startsInFlight.withLock { $0[id, default: 0] += 1 }
+        return {
+            startsInFlight.withLock {
+                if let count = $0[id], count > 1 {
+                    $0[id] = count - 1
+                } else {
+                    $0.removeValue(forKey: id)
+                }
+            }
+        }
+    }
+
+    static func isStarting(id: String) -> Bool {
+        startsInFlight.withLock { $0[id] != nil }
+    }
+
     typealias FileContents = (EXT4.EXT4Reader, FilePath, UInt64) -> any ReadableStream
 
     static let fileCopyBufferSize = 1 << 20
@@ -76,8 +97,9 @@ enum VolumeCopyUp {
         fromRootfs rootfsPath: String,
         sourcePath: String,
         logger: Logger,
-        fileContents: FileContents = ext4FileContents
-    ) throws {
+        fileContents: FileContents = ext4FileContents,
+        canReplace: () async -> Bool = { true }
+    ) async throws {
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath))
         let source = FilePath(sourcePath.hasPrefix("/") ? sourcePath : "/\(sourcePath)")
 
@@ -126,7 +148,7 @@ enum VolumeCopyUp {
         try formatter.close()
 
         // The source copy can take time. Leave the old image alone if it no longer looks empty.
-        guard isEmpty(volumeImagePath: volumeImagePath) else { return }
+        guard await canReplace(), isEmpty(volumeImagePath: volumeImagePath) else { return }
         _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging)
         completed = true
     }

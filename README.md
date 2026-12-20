@@ -333,7 +333,7 @@ service's environment or run `socktainer` manually.
 Apple Container creates EXT4 volumes with a `/lost+found` directory. When
 Socktainer prepares an empty volume during copy-up, it removes this directory
 from the replacement image so Postgres can initialize its data directory.
-Socktainer skips copy-up for volumes already named by another container.
+Socktainer skips copy-up when another container may have the image open.
 
 ### Loopback URLs in environment variables
 
