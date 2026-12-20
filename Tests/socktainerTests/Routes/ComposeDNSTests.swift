@@ -72,6 +72,48 @@ struct ComposeDNSTests {
         #expect(entries["web"] == namedIP, "compose alias must also use the DNS-forwarded network's IP")
     }
 
+    @Test("Start registers the service name only on networks whose endpoint carried it (#579)")
+    func startRegistersServiceNameOnlyWhereSent() async throws {
+        let nativeId = "alias-a-test-1"
+        let sharedIP = "192.168.253.3"
+        let projectIP = "192.168.252.3"
+        let snapshot = try makeMultiNetworkSnapshot(
+            nativeId: nativeId,
+            attachments: [(network: "shared-net", ip: sharedIP), (network: "alias-a_default", ip: projectIP)],
+            labels: [
+                "com.docker.compose.service": "test",
+                "com.docker.compose.project": "alias-a",
+                "socktainer.dns.names": "alias-a-test-1,test,alias-a-test-1",
+                NetworkScopedDNSNames.label: #"{"alias-a_default":["alias-a-test-1","test"],"shared-net":["alias-a-test-1"]}"#,
+            ]
+        )
+        let dnsServer = SocktainerDNSServer()
+
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            app.storage[SocktainerDNSServerKey.self] = dnsServer
+            app.storage[EventBroadcasterKey.self] = EventBroadcaster()
+            try app.register(collection: ContainerStartRoute(client: ComposeMock(snapshot: snapshot)))
+
+            try await app.testing().test(.POST, "/v1.51/containers/\(nativeId)/start") { _ async in }
+        }
+
+        // A peer whose sidecar is on shared-net, and which is on no other network of this container.
+        let peerOnShared: [UInt8] = [192, 168, 253, 99]
+        #expect(dnsServer.lookupAddress("alias-a-test-1", clientIP: peerOnShared) == [192, 168, 253, 3])
+        #expect(dnsServer.lookupAddress("test.alias-a", clientIP: peerOnShared) == [192, 168, 253, 3])
+        #expect(
+            dnsServer.lookupAddress("test", clientIP: [192, 168, 252, 99]) == [192, 168, 252, 3],
+            "the service name resolves on the network it was sent for")
+
+        // Cleanup by the primary (first) address removes the names whichever networks they were on.
+        ContainerAliasCleanup.unregisterAllAliases(
+            nativeId: nativeId, labels: snapshot.configuration.labels, cachedIP: sharedIP, dnsServer: dnsServer)
+        #expect(dnsServer.listEntries().isEmpty)
+    }
+
     @Test("Start registers only service alias when project label is absent")
     func startRegistersServiceOnlyWithoutProject() async throws {
         let snapshot = try makeSnapshot(
@@ -333,13 +375,17 @@ struct ComposeDNSTests {
 
     @Test("POST /networks/{id}/connect returns 200")
     func networkConnectReturns200() async throws {
+        let snapshot = try makeSnapshot(nativeId: "net-connect", ip: "192.168.65.50", labels: [:])
         try await withApp(configure: { _ in }) { app in
             let regexRouter = app.regexRouter(with: app.logger)
             app.setRegexRouter(regexRouter)
             regexRouter.installMiddleware(on: app)
-            try app.register(collection: NetworkConnectRoute())
+            try app.register(collection: NetworkConnectRoute(client: ComposeMock(snapshot: snapshot)))
 
-            try await app.testing().test(.POST, "/v1.51/networks/myapp_default/connect") { res async in
+            try await app.testing().test(
+                .POST, "/v1.51/networks/myapp_default/connect",
+                beforeRequest: { req in try req.content.encode(["Container": "net-connect"], as: .json) }
+            ) { res async in
                 #expect(res.status == .ok)
             }
         }
@@ -347,13 +393,17 @@ struct ComposeDNSTests {
 
     @Test("POST /networks/{id}/disconnect returns 200")
     func networkDisconnectReturns200() async throws {
+        let snapshot = try makeSnapshot(nativeId: "net-disconnect", ip: "192.168.65.51", labels: [:])
         try await withApp(configure: { _ in }) { app in
             let regexRouter = app.regexRouter(with: app.logger)
             app.setRegexRouter(regexRouter)
             regexRouter.installMiddleware(on: app)
-            try app.register(collection: NetworkDisconnectRoute())
+            try app.register(collection: NetworkDisconnectRoute(client: ComposeMock(snapshot: snapshot)))
 
-            try await app.testing().test(.POST, "/v1.51/networks/myapp_default/disconnect") { res async in
+            try await app.testing().test(
+                .POST, "/v1.51/networks/myapp_default/disconnect",
+                beforeRequest: { req in try req.content.encode(["Container": "net-disconnect"], as: .json) }
+            ) { res async in
                 #expect(res.status == .ok)
             }
         }

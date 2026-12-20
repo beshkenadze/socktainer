@@ -24,29 +24,7 @@ struct ClientNetworkService: ClientNetworkProtocol {
         // Map containers to networks
         for i in 0..<allNetworks.count {
             let network = allNetworks[i]
-            var containersForNetwork: [String: NetworkContainer] = [:]
-            for container in allContainers {
-                // Exclude internal Socktainer DNS sidecars from the Docker API view.
-                // If CoreDNS shows up as an attached container, docker compose down
-                // reports "Resource is still in use" and skips the DELETE /networks/{id}
-                // call — preventing our cleanup hook from firing.
-                guard !ClientContainerService.isDNSSidecar(container) else {
-                    continue
-                }
-                for attachment in container.networks {
-                    if attachment.network == network.Id || attachment.network == network.Name {
-                        let nc = NetworkContainer(
-                            Name: container.id,
-                            EndpointID: nil,  // Apple container doesn't have a matching field
-                            MacAddress: nil,  // Apple container doesn't have a matching field
-                            IPv4Address: String(describing: attachment.ipv4Address),
-                            IPv6Address: nil
-                        )
-                        containersForNetwork[container.id] = nc
-                        logger.debug("Container \(container.id) attached to network \(network.Name) (ID: \(network.Id))")
-                    }
-                }
-            }
+            let containersForNetwork = Self.containers(attachedTo: network, in: allContainers)
             if !containersForNetwork.isEmpty {
                 allNetworks[i] = RESTNetworkSummary(
                     Name: network.Name,
@@ -70,7 +48,33 @@ struct ClientNetworkService: ClientNetworkProtocol {
             }
         }
 
-        return Self.applyFilters(allNetworks, filters: filters, logger: logger)
+        return try Self.applyFilters(allNetworks, filters: filters, logger: logger)
+    }
+
+    /// The network's `Containers` map. Keyed by the Docker container ID, as Docker does, so
+    /// the keys match the `Id` from `GET /containers/json` and `GET /containers/{id}/json`;
+    /// clients such as .NET Aspire's DCP look containers up in it by that ID.
+    static func containers(attachedTo network: RESTNetworkSummary, in containers: [ContainerSnapshot]) -> [String: NetworkContainer] {
+        var result: [String: NetworkContainer] = [:]
+        for container in containers {
+            // Exclude internal Socktainer DNS sidecars from the Docker API view.
+            // If CoreDNS shows up as an attached container, docker compose down
+            // reports "Resource is still in use" and skips the DELETE /networks/{id}
+            // call — preventing our cleanup hook from firing.
+            guard !ClientContainerService.isDNSSidecar(container) else {
+                continue
+            }
+            for attachment in container.networks where attachment.network == network.Id || attachment.network == network.Name {
+                result[DockerContainerID.hexId(for: container)] = NetworkContainer(
+                    Name: container.id,
+                    EndpointID: nil,  // Apple container doesn't have a matching field
+                    MacAddress: nil,  // Apple container doesn't have a matching field
+                    IPv4Address: String(describing: attachment.ipv4Address),
+                    IPv6Address: nil
+                )
+            }
+        }
+        return result
     }
 
     /// Applies Docker network list/prune filters. Multiple values for the same
@@ -78,11 +82,10 @@ struct ClientNetworkService: ClientNetworkProtocol {
     /// keys AND together — the same OR/AND combination moby's filters.Args
     /// implements. `label` is the exception: every label filter must match,
     /// as in moby.
-    static func applyFilters(_ allNetworks: [RESTNetworkSummary], filters: String?, logger: Logger) -> [RESTNetworkSummary] {
-        guard let filters = filters, let data = filters.data(using: .utf8) else { return allNetworks }
-        guard let filtersDict = try? JSONDecoder().decode([String: [String]].self, from: data) else { return allNetworks }
-        // If filtersDict contains only unknown keys, return []
+    static func applyFilters(_ allNetworks: [RESTNetworkSummary], filters: String?, logger: Logger) throws -> [RESTNetworkSummary] {
         let knownKeys: Set<String> = ["dangling", "driver", "id", "label", "name", "scope", "type"]
+        let filtersDict = try DockerFilterParser.parse(filters, allowedKeys: knownKeys)
+        // If filtersDict contains only unknown keys, return []
         let filterKeys = Set(filtersDict.keys)
         if !filterKeys.isEmpty && filterKeys.isDisjoint(with: knownKeys) {
             logger.info("All filter keys are unknown: \(filterKeys). Returning empty result.")
@@ -110,10 +113,9 @@ struct ClientNetworkService: ClientNetworkProtocol {
             }
             if let labels = filtersDict["label"] {
                 for label in labels {
-                    if label.contains("=") {
-                        let parts = label.split(separator: "=", maxSplits: 1)
-                        let key = String(parts[0])
-                        let value = String(parts[1])
+                    if let eq = label.firstIndex(of: "=") {
+                        let key = String(label[..<eq])
+                        let value = String(label[label.index(after: eq)...])
                         if LabelNormalization.filterValue(in: network.Labels, forKey: key) != value {
                             excludedReason = "label key=value mismatch"
                         }

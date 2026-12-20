@@ -367,7 +367,7 @@ struct EventsRouteHeadFlushTests {
 
 /// A blocking TCP client, so the test sees exactly what reaches the socket and
 /// when, without an HTTP client waiting for a body that never ends.
-private final class RawHTTPConnection: @unchecked Sendable {
+final class RawHTTPConnection: @unchecked Sendable {
     struct Failure: Error { let call: String }
 
     private let fd: Int32

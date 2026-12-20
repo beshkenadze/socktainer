@@ -79,6 +79,27 @@ struct ContainerInspectRouteNetworkSettingsTests {
         }
     }
 
+    @Test("A container created with --rm reports HostConfig.AutoRemove, one created without it false")
+    func autoRemoveIsReported() async throws {
+        let claim = try await PreStartInjectionStore.shared.claimCreateOptions(containerId: "c-rm", autoRemove: true)
+        await PreStartInjectionStore.shared.confirm(claim)
+        let removed = makeSnapshot(id: "c-rm", status: .running, configuredNetworks: [], liveNetworks: [])
+        try await withRoute(container: removed) { app in
+            try await app.testing().test(.GET, "/v1.51/containers/c-rm/json") { res async throws in
+                let inspect = try res.content.decode(RESTContainerInspect.self)
+                #expect(inspect.HostConfig.AutoRemove == true)
+            }
+        }
+        try await PreStartInjectionStore.shared.clear(containerId: "c-rm")
+        let kept = makeSnapshot(id: "c-kept", status: .running, configuredNetworks: [], liveNetworks: [])
+        try await withRoute(container: kept) { app in
+            try await app.testing().test(.GET, "/v1.51/containers/c-kept/json") { res async throws in
+                let inspect = try res.content.decode(RESTContainerInspect.self)
+                #expect(inspect.HostConfig.AutoRemove == false)
+            }
+        }
+    }
+
     @Test("A stopped container still reports its configured network attachment")
     func stoppedContainerReportsConfiguredNetwork() async throws {
         let container = makeSnapshot(
@@ -92,6 +113,111 @@ struct ContainerInspectRouteNetworkSettingsTests {
                 let inspect = try res.content.decode(RESTContainerInspect.self)
                 #expect(inspect.NetworkSettings.Networks?.keys.contains("mynet") == true)
                 #expect(inspect.Config.NetworkDisabled == false)
+            }
+        }
+    }
+
+    @Test("A running container reports the aliases from its configured attachment")
+    func runningContainerReportsConfiguredAliases() async throws {
+        // The live attachment carries no aliases; only the persisted configuration does.
+        let attachment = try ContainerResource.Attachment(
+            network: "mynet",
+            hostname: "c1",
+            ipv4Address: CIDRv4("192.168.64.5/24"),
+            ipv4Gateway: IPv4Address("192.168.64.1"),
+            ipv6Address: nil,
+            macAddress: nil
+        )
+        let container = makeSnapshot(
+            id: "c1",
+            status: .running,
+            configuredNetworks: [
+                AttachmentConfiguration(network: "mynet", options: AttachmentOptions(hostname: "c1", aliases: ["api.test", "db.test"]))
+            ],
+            liveNetworks: [attachment]
+        )
+        try await withRoute(container: container) { app in
+            try await app.testing().test(.GET, "/v1.51/containers/c1/json") { res async throws in
+                let inspect = try res.content.decode(RESTContainerInspect.self)
+                let endpoint = inspect.NetworkSettings.Networks?["mynet"]
+                #expect(endpoint?.IPAddress == "192.168.64.5")
+                #expect(endpoint?.Aliases == ["api.test", "db.test"])
+            }
+        }
+    }
+
+    @Test("A zone-qualified alias is reported as the client sent it")
+    func zoneQualifiedAliasIsShortened() async throws {
+        let attachment = try ContainerResource.Attachment(
+            network: "mynet",
+            hostname: "c1",
+            ipv4Address: CIDRv4("192.168.64.5/24"),
+            ipv4Gateway: IPv4Address("192.168.64.1"),
+            ipv6Address: nil,
+            macAddress: nil
+        )
+        let container = makeSnapshot(
+            id: "c1",
+            status: .running,
+            configuredNetworks: [
+                AttachmentConfiguration(
+                    network: "mynet",
+                    options: AttachmentOptions(hostname: "c1", aliases: ["api.mynet.test"])
+                )
+            ],
+            liveNetworks: [attachment]
+        )
+        try await withRoute(container: container) { app in
+            app.storage[DNSDomainKey.self] = "test"
+            try await app.testing().test(.GET, "/v1.51/containers/c1/json") { res async throws in
+                let inspect = try res.content.decode(RESTContainerInspect.self)
+                #expect(inspect.NetworkSettings.Networks?["mynet"]?.Aliases == ["api"])
+            }
+        }
+    }
+
+    @Test("A stopped container reports the aliases from its configured attachment")
+    func stoppedContainerReportsConfiguredAliases() async throws {
+        let container = makeSnapshot(
+            id: "c1",
+            status: .stopped,
+            configuredNetworks: [
+                AttachmentConfiguration(network: "mynet", options: AttachmentOptions(hostname: "c1", aliases: ["api.test"]))
+            ],
+            liveNetworks: []
+        )
+        try await withRoute(container: container) { app in
+            try await app.testing().test(.GET, "/v1.51/containers/c1/json") { res async throws in
+                let inspect = try res.content.decode(RESTContainerInspect.self)
+                #expect(inspect.NetworkSettings.Networks?["mynet"]?.Aliases == ["api.test"])
+            }
+        }
+    }
+
+    @Test("A network without aliases reports no Aliases key at all")
+    func networkWithoutAliasesReportsNoAliases() async throws {
+        let attachment = try ContainerResource.Attachment(
+            network: "mynet",
+            hostname: "c1",
+            ipv4Address: CIDRv4("192.168.64.5/24"),
+            ipv4Gateway: IPv4Address("192.168.64.1"),
+            ipv6Address: nil,
+            macAddress: nil
+        )
+        let container = makeSnapshot(
+            id: "c1",
+            status: .running,
+            configuredNetworks: [AttachmentConfiguration(network: "mynet", options: AttachmentOptions(hostname: "c1"))],
+            liveNetworks: [attachment]
+        )
+        try await withRoute(container: container) { app in
+            try await app.testing().test(.GET, "/v1.51/containers/c1/json") { res async throws in
+                let body = try #require(JSONSerialization.jsonObject(with: Data(buffer: res.body)) as? [String: Any])
+                let networkSettings = try #require(body["NetworkSettings"] as? [String: Any])
+                let networks = try #require(networkSettings["Networks"] as? [String: Any])
+                let endpoint = try #require(networks["mynet"] as? [String: Any])
+                // Aliases must be absent, never an empty list.
+                #expect(endpoint["Aliases"] == nil)
             }
         }
     }
@@ -240,7 +366,14 @@ struct ContainerInspectRouteRestartPolicyTests {
 
     // MARK: - Helpers
 
-    private func makeSnapshot(nativeId: String, restartPolicyLabel: String? = nil) -> ContainerSnapshot {
+    /// `startedDate` defaults to a past date so the `.stopped` snapshot reads as
+    /// a container that ran and exited. Pass `nil` for one that was never started.
+    private func makeSnapshot(
+        nativeId: String,
+        restartPolicyLabel: String? = nil,
+        status: RuntimeStatus = .stopped,
+        startedDate: Date? = Date(timeIntervalSinceNow: -30)
+    ) -> ContainerSnapshot {
         let proc = ProcessConfiguration(
             executable: "/bin/sh",
             arguments: [],
@@ -261,15 +394,7 @@ struct ContainerInspectRouteRestartPolicyTests {
         if let restartPolicyLabel {
             containerConfig.labels = [RestartPolicyManager.label: restartPolicyLabel]
         }
-        // These snapshots represent containers that ran and stopped; without a
-        // startedDate inspect classifies them as "created" (moby container/state.go:
-        // StartedAt zero ⇒ created), which is not what this suite exercises.
-        return ContainerSnapshot(
-            configuration: containerConfig,
-            status: .stopped,
-            networks: [],
-            startedDate: Date(timeIntervalSinceNow: -60)
-        )
+        return ContainerSnapshot(configuration: containerConfig, status: status, networks: [], startedDate: startedDate)
     }
 
     private func encodedPolicy(name: String, maximumRetryCount: Int? = nil) -> String {
@@ -386,6 +511,92 @@ struct ContainerInspectRouteRestartPolicyTests {
                 #expect(inspect.State.Status == "exited")
             }
         }
+    }
+
+    @Test("A container that was never started reports created, not exited")
+    func neverStartedReportsCreated() async throws {
+        let nativeId = "inspect-never-started-ctr"
+        let snapshot = makeSnapshot(nativeId: nativeId, startedDate: nil)
+        let mock = InspectMock(snapshot: snapshot)
+
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            try app.register(collection: ContainerInspectRoute(client: mock))
+
+            try await app.testing().test(.GET, "/v1.51/containers/\(nativeId)/json") { res async throws in
+                let inspect = try res.content.decode(RESTContainerInspect.self)
+                #expect(inspect.State.Status == "created")
+                #expect(inspect.State.Running == false)
+                #expect(inspect.State.Dead == false, "a container that never ran is not dead")
+            }
+        }
+    }
+
+    @Test("A container that ran and stopped reports exited without a failed-removal state")
+    func stoppedAfterRunningReportsExited() async throws {
+        let nativeId = "inspect-ran-then-stopped-ctr"
+        let snapshot = makeSnapshot(nativeId: nativeId)
+        let mock = InspectMock(snapshot: snapshot)
+
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            try app.register(collection: ContainerInspectRoute(client: mock))
+
+            try await app.testing().test(.GET, "/v1.51/containers/\(nativeId)/json") { res async throws in
+                let inspect = try res.content.decode(RESTContainerInspect.self)
+                #expect(inspect.State.Status == "exited")
+                #expect(inspect.State.Dead == false)
+            }
+        }
+    }
+
+    // MARK: - StartedAt / FinishedAt (#529)
+
+    /// Docker reports an unset timestamp as Go's zero time; Go clients (e.g. the .NET Aspire
+    /// orchestrator DCP) decode these fields into `time.Time` and fail on an empty string.
+    private func inspectState(_ snapshot: ContainerSnapshot) async throws -> socktainer.ContainerState {
+        let mock = InspectMock(snapshot: snapshot)
+        var state: socktainer.ContainerState?
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            try app.register(collection: ContainerInspectRoute(client: mock))
+
+            try await app.testing().test(.GET, "/v1.51/containers/\(snapshot.id)/json") { res async throws in
+                #expect(res.status == .ok)
+                state = try res.content.decode(RESTContainerInspect.self).State
+            }
+        }
+        return try #require(state)
+    }
+
+    @Test("A never-started container reports Docker's zero time for StartedAt and FinishedAt")
+    func neverStartedReportsZeroTimes() async throws {
+        let state = try await inspectState(makeSnapshot(nativeId: "inspect-zero-time-created", startedDate: nil))
+        #expect(state.StartedAt == "0001-01-01T00:00:00Z")
+        #expect(state.FinishedAt == "0001-01-01T00:00:00Z")
+    }
+
+    @Test("A running container reports its start time and Docker's zero time for FinishedAt")
+    func runningReportsZeroFinishedAt() async throws {
+        let startedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let state = try await inspectState(
+            makeSnapshot(nativeId: "inspect-zero-time-running", status: .running, startedDate: startedDate))
+        #expect(state.StartedAt == AppleContainerTimestampResolver.iso8601Timestamp(startedDate))
+        #expect(state.FinishedAt == "0001-01-01T00:00:00Z")
+    }
+
+    @Test("A stopped container reports its start time and Docker's zero time for the unknown FinishedAt")
+    func stoppedReportsZeroFinishedAt() async throws {
+        let startedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let state = try await inspectState(makeSnapshot(nativeId: "inspect-zero-time-stopped", startedDate: startedDate))
+        #expect(state.StartedAt == AppleContainerTimestampResolver.iso8601Timestamp(startedDate))
+        #expect(state.FinishedAt == "0001-01-01T00:00:00Z")
     }
 }
 
@@ -541,5 +752,61 @@ struct ContainerInspectRoutePortBindingsTests {
     func portBindingsEmptyWhenNothingPublished() async throws {
         let inspect = try await inspect(makeSnapshot(nativeId: "inspect-no-ports-ctr", ports: []))
         #expect(inspect.HostConfig.PortBindings?.isEmpty == true)
+    }
+
+    @Test("One container port published on two host ports reports both bindings instead of crashing")
+    func oneContainerPortOnTwoHostPorts() async throws {
+        let snapshot = makeSnapshot(
+            nativeId: "inspect-port-two-host-ports-ctr",
+            ports: [try publishPort("0.0.0.0", 27017, 27017), try publishPort("0.0.0.0", 27018, 27017)]
+        )
+        let inspect = try await inspect(snapshot)
+        #expect(inspect.Config.ExposedPorts?.keys.sorted() == ["27017/tcp"])
+        #expect(inspect.NetworkSettings.Ports?["27017/tcp"]?.compactMap(\.HostPort).sorted() == ["27017", "27018"])
+    }
+}
+
+@Suite("ContainerInspectRoute — State.ExitCode")
+struct ContainerInspectRouteExitCodeTests {
+
+    private func inspectExitCode(id: String, status: RuntimeStatus) async throws -> Int {
+        let container = makeSnapshot(id: id, status: status, configuredNetworks: [], liveNetworks: [])
+        var exitCode: Int?
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            try app.register(collection: ContainerInspectRoute(client: MockContainerClient(containers: [container])))
+
+            try await app.testing().test(.GET, "/v1.51/containers/\(id)/json") { res async throws in
+                exitCode = try res.content.decode(RESTContainerInspect.self).State.ExitCode
+            }
+        }
+        return try #require(exitCode)
+    }
+
+    @Test("A stopped container reports the exit code its init process recorded")
+    func stoppedContainerReportsRecordedExitCode() async throws {
+        let id = "inspect-exit-code-stopped"
+        await ContainerExitCodeStore.shared.set(id: id, code: 5)
+        let exitCode = try await inspectExitCode(id: id, status: .stopped)
+        await ContainerExitCodeStore.shared.remove(id: id)
+
+        #expect(exitCode == 5)
+    }
+
+    @Test("A stopped container with no recorded exit reports 0")
+    func stoppedContainerWithoutRecordReportsZero() async throws {
+        #expect(try await inspectExitCode(id: "inspect-exit-code-never-ran", status: .stopped) == 0)
+    }
+
+    @Test("A running container reports 0, even with an earlier run's code still recorded")
+    func runningContainerReportsZero() async throws {
+        let id = "inspect-exit-code-running"
+        await ContainerExitCodeStore.shared.set(id: id, code: 5)
+        let exitCode = try await inspectExitCode(id: id, status: .running)
+        await ContainerExitCodeStore.shared.remove(id: id)
+
+        #expect(exitCode == 0)
     }
 }

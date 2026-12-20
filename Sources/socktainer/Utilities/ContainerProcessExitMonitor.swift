@@ -29,6 +29,8 @@ enum ContainerProcessExitMonitor {
         outputFlushGraceNs: UInt64 = ContainerProcessExitMonitor.outputFlushGraceNs,
         exitCodeRetryDelayNs: UInt64 = 100_000_000
     ) async -> Int32 {
+        // The run's generation: a later start, or a failed one, must keep its own code.
+        let generation = await ContainerExitCodeStore.shared.currentGeneration(id: nativeId)
         let code = await ContainerExitCodeStore.resolveExitCode(retryDelayNs: exitCodeRetryDelayNs, wait: wait)
         await ProcessRegistry.shared.remove(id: nativeId)
 
@@ -46,8 +48,8 @@ enum ContainerProcessExitMonitor {
         // Sleep before recording the code: lets this attachment's own output flush before
         // any die observer wakes and races ahead.
         try? await Task.sleep(nanoseconds: outputFlushGraceNs)
-        await ContainerExitCodeStore.shared.set(id: nativeId, code: code)
-        await ContainerExitCodeStore.shared.set(id: hexId, code: code)
+        let current = await ContainerExitCodeStore.shared.set(id: nativeId, code: code, generation: generation)
+        if current { await ContainerExitCodeStore.shared.set(id: hexId, code: code) }
 
         // Emit `die` when no start-route observer owns this exit: a container that exits before
         // the `POST /start` that started it has armed its observer, which would otherwise never

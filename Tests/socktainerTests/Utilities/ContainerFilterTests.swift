@@ -233,6 +233,16 @@ struct ContainerFilterTests {
         #expect(result.isEmpty)
     }
 
+    @Test("exited=0 drops a container that was never started — it has no exit code")
+    func exitedKeyExcludesNeverStarted() throws {
+        let containers = [
+            try makeSnapshot(id: "filter-never-started-ctr", status: .stopped, startedDate: nil),
+            try makeSnapshot(id: "filter-exited-ctr", status: .stopped),
+        ]
+        let result = ClientContainerService.applyFilters(containers, filters: ["exited": ["0"]])
+        #expect(result.map(\.id) == ["filter-exited-ctr"])
+    }
+
     // MARK: - id prefix match
 
     @Test("id filter matches truncated hex ID prefix")
@@ -352,6 +362,8 @@ struct ContainerFilterTests {
 
 // MARK: - Helpers
 
+/// `startedDate` defaults to a past date so a `.stopped` snapshot reads as a
+/// container that ran and exited. Pass `nil` for one that was never started.
 private func makeSnapshot(
     id: String,
     status: RuntimeStatus = .running,

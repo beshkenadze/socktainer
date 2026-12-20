@@ -9,7 +9,7 @@ import Vapor
         entrypoint: [String]? = nil, cmd: [String]? = nil,
         imageEntrypoint: [String]? = ["/image-ep"], imageCmd: [String]? = ["image-cmd"]
     ) throws -> [String] {
-        let resolved = try ContainerCreateRoute.resolveCommandLine(
+        let resolved = try ContainerCreateRoute.resolveExecutable(
             requestEntrypoint: entrypoint, requestCmd: cmd, imageEntrypoint: imageEntrypoint, imageCmd: imageCmd)
         return [resolved.executable] + resolved.arguments
     }
@@ -34,9 +34,10 @@ import Vapor
         #expect(try commandLine(cmd: []) == ["/image-ep", "image-cmd"])
     }
 
-    @Test func emptyEntrypointClearsImageEntrypointAndCmd() throws {
+    @Test func emptyEntrypointClearsImageEntrypoint() throws {
         #expect(try commandLine(entrypoint: [], cmd: ["req-cmd"]) == ["req-cmd"])
-        #expect(throws: Abort.self) { try commandLine(entrypoint: []) }
+        #expect(try commandLine(entrypoint: []) == ["image-cmd"])
+        #expect(throws: Abort.self) { try commandLine(entrypoint: [], imageCmd: nil) }
     }
 
     @Test func emptyEntrypointWithEmptyCmdUsesImageCmd() throws {

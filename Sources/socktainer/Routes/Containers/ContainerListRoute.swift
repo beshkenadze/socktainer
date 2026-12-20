@@ -69,14 +69,15 @@ extension ContainerListRoute {
 
                 let networkMode = container.networks.first?.network ?? "default"
 
+                let aliasesByNetwork = container.configuration.endpointAliasesByNetwork(dnsDomain: req.application.dnsDomain)
                 let networkSettings = Dictionary(
                     container.networks.map { attachment in
-                        (attachment.network, ContainerEndpointSettings.live(attachment))
+                        (attachment.network, ContainerEndpointSettings.live(attachment, aliases: aliasesByNetwork[attachment.network]))
                     },
                     uniquingKeysWith: { first, _ in first }
                 )
 
-                let mounts = container.configuration.mounts.map { mount in
+                let mounts = DockerEnvFile.reported(container.configuration.mounts).map { mount in
                     let mountType: String
                     let mountName: String?
                     let driver: String?

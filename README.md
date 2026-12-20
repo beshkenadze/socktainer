@@ -32,6 +32,7 @@
   - [Usage 🚀](#usage-🚀)
     - [Volume sync mode](#volume-sync-mode)
     - [VM memory](#vm-memory)
+    - [DNS upstream](#dns-upstream)
     - [Volume compatibility — Postgres](#volume-compatibility--postgres)
   - [Building from Source 🏗️](#building-from-source-🏗️)
     - [Prerequisites](#prerequisites)
@@ -222,6 +223,11 @@ context pointing at the machine's usual socket. Startup housekeeping remains
 enabled for custom sockets; pass `--no-startup-housekeeping` only when another
 bridge owns DNS-sidecar adoption and orphaned-network reaping for the runtime.
 
+Startup restart recovery defaults to `--restart-recovery`. Use
+`--no-restart-recovery` to skip container lifecycle recovery while keeping other
+housekeeping enabled. Passing `--no-startup-housekeeping` also skips restart
+recovery, even if `--restart-recovery` is set.
+
 
 ### Volume sync mode
 
@@ -297,6 +303,53 @@ services:
     mem_limit: 256m
 ```
 
+### DNS upstream
+
+Socktainer runs an embedded DNS server that resolves container names and forwards other
+multi-label names (e.g. `github.com`) to an upstream resolver; unknown single-label names are
+answered locally (NXDOMAIN/NODATA) and never forwarded. By default the upstream is the IPv4 gateway of the
+`default` network (the vmnet gateway, e.g. `192.168.64.1`), falling back to `1.1.1.1` if the
+gateway cannot be read.
+
+On some managed Macs the vmnet gateway does not answer DNS queries, so containers on named
+networks cannot resolve external names. The override only affects the embedded server, so it
+applies to containers on named networks (including Docker Compose); containers on the
+`default` network still query the vmnet gateway directly unless an upstream is configured (see below).
+
+Point it at a resolver that already runs on the host (macOS has none on `127.0.0.1:53` by
+default), for example a local DNS proxy installed by security or VPN software, or one you run
+yourself. The address must be an IPv4 literal, with an optional port (default `53`):
+
+```bash
+socktainer --dns-upstream 127.0.0.1
+SOCKTAINER_DNS_UPSTREAM=127.0.0.1:5353 socktainer
+```
+
+Use `auto` to follow the Mac's own DNS resolvers instead of naming one. Socktainer then forwards
+to the global default resolvers (from SystemConfiguration, falling back to `/etc/resolv.conf`),
+tries them in order if one answers SERVFAIL or REFUSED, and picks up changes such as a VPN
+connecting or a network switch without a restart. Only IPv4 resolvers are used, and scoped or
+split DNS (`/etc/resolver/*`, per-domain VPN resolvers) is not consulted; with no usable resolver
+it uses the default described above.
+
+```bash
+socktainer --dns-upstream auto
+SOCKTAINER_DNS_UPSTREAM=auto socktainer
+```
+
+When an upstream is configured (an address or `auto`), containers on the `default` network get
+the embedded DNS server's forwarder as their nameserver too, so they use the same upstream, and
+an explicit `--dns` / `HostConfig.Dns` (for example Compose `dns:`) is kept instead of being
+replaced by the forwarder.
+
+Do not point it at socktainer's own DNS port; that configuration is ignored with an error.
+
+The `--dns-upstream` flag takes precedence over `SOCKTAINER_DNS_UPSTREAM`, which takes
+precedence over gateway auto-detection. An invalid `--dns-upstream` value stops startup; an
+invalid `SOCKTAINER_DNS_UPSTREAM` value is ignored with a warning. If you run socktainer as a
+Homebrew service, the service does not read your shell environment, so set the variable in the
+service's environment or run `socktainer` manually.
+
 ### Volume compatibility — Postgres
 
 New Apple Container volumes contain `/lost+found`, which can prevent Postgres
@@ -316,6 +369,16 @@ Like Docker, Socktainer passes environment values through unchanged, so
 URL-form values (`scheme://127.0.0.1:PORT` or `user@127.0.0.1:PORT`) rewritten
 to the network gateway for a container on a named network, opt in with the
 `socktainer.rewrite-loopback=true` container label.
+
+### Peer hostnames in environment variables
+
+Container hostnames in environment values are also left unchanged and resolved
+through DNS at runtime. To have connection-string positions
+(`scheme://NAME:PORT`, `user@NAME:PORT` or `host=NAME`) rewritten to the
+current IP of the container that owns `NAME`, for a container on a named
+network, opt in with the `socktainer.rewrite-peer-hostnames=true` container
+label. The IP is captured when the container is created, so it goes stale if
+that peer is later re-created with a new address.
 
 ---
 
@@ -424,16 +487,18 @@ Ownership rules:
 - Running third-party container workloads carries inherent risks. Review sandboxing and container configurations 🔒
 - Docker API compatibility is **partial**, focused on commonly used endpoints. See `Sources/socktainer/Routes/` for implemented routes
 - Private registry auth currently depends on Apple `container` behavior. If login succeeds but private pulls/builds still fail, a manual workaround may be required. See [apple/container#816 comment 3534438608](https://github.com/apple/container/issues/816#issuecomment-3534438608) and [comment 3503618765](https://github.com/apple/container/issues/816#issuecomment-3503618765).
-- `docker run --privileged` has no direct Apple Containerization equivalent — Apple Container has no privileged mode — but socktainer maps it onto the closest available approximation: **granting every capability** (`--cap-add=ALL`), the same grant its own builder container uses. This is enough to unblock common uses of `--privileged` (e.g. buildx's `docker-container` driver rbind-mounting its build context), but it is not a full equivalent of real privileged mode — device access, seccomp, and AppArmor are unaffected. Use granular `--cap-add` / `--cap-drop` (and `--read-only`, `--sysctl`) directly if you need finer control than "all or nothing."
+- `docker run --privileged` has no direct Apple Containerization equivalent — Apple Container has no privileged mode — but socktainer maps it onto the closest available approximation: **granting every capability** (`--cap-add=ALL`), the same grant its own builder container uses, and, as Docker does, **dropping the default masked and read-only paths** (so `/proc/sys` is writable; explicit `MaskedPaths`/`ReadonlyPaths` still apply). This is enough to unblock common uses of `--privileged` (e.g. buildx's `docker-container` driver rbind-mounting its build context, or Dagger's engine enabling IP forwarding), but it is not a full equivalent of real privileged mode — device access, seccomp, and AppArmor are unaffected. Use granular `--cap-add` / `--cap-drop` (and `--read-only`, `--sysctl`) directly if you need finer control than "all or nothing."
 - `docker run --cpus` is honored, but Apple Container allocates a **whole vCPU count** to each container's VM rather than throttling a shared kernel's CFS quota. A fractional value is floored to the nearest whole core (minimum 1) — e.g. `--cpus=1.5` gets 1 vCPU, `--cpus=0.5` still gets 1. `--cpu-shares` (relative weighting) and `--cpu-period`/`--cpu-quota` have no equivalent and are not applied.
+- On Apple silicon, every container's VM gets **Rosetta** when Rosetta is already installed, so x86_64 binaries run inside any container, as they do under Docker Desktop and colima. An amd64 container gets Rosetta whether or not it is installed (Apple installs it on first use); an arm64 container on a host without Rosetta does not. The startup log reports the host's Rosetta state. This is decided when a container is created: a container created before upgrading keeps its old settings until it is recreated (for a buildx builder, `docker buildx rm` then `docker buildx create`).
+- In an arm64 container that has Rosetta, socktainer also **masks the x86_64 QEMU that BuildKit and Dagger's engine bundle** (`/usr/bin/buildkit-qemu-x86_64`, `/usr/local/bin/buildkit-qemu-x86_64`), replacing the file with `/dev/null`. Both tools decide whether to emulate amd64 with a self-check that always fails under Rosetta, because it runs in an empty chroot where Rosetta cannot start ([moby/buildkit#7110](https://github.com/moby/buildkit/issues/7110)), and then fall back to that QEMU. With it masked, they run `linux/amd64` steps natively and the kernel hands them to Rosetta, which is what Apple's own builder does by renaming the file at startup. A buildx builder still lists only `linux/arm64` in `docker buildx ls`, because the self-check still fails, but `--platform linux/amd64` builds work and run under Rosetta.
 - Bind-mounting `/var/run/docker.sock` (e.g. `-v /var/run/docker.sock:/var/run/docker.sock`, used by tools like Supabase's `vector` log collector) is **transparently relayed** to socktainer's own Docker-compatible API, rather than dropped. This matches Docker's own behavior for the same bind mount, and carries the same well-known risk: **any container that requests this mount gets full control of every other container socktainer manages**, not just itself — the same exposure Docker itself has always had with this idiom, not something new to socktainer. This scales with the number of containers that request the mount, since each gets its own fully-privileged, independent connection.
 - `docker export` streams the container's root filesystem; exporting a running container yields a volatile snapshot, same as Docker. One visible difference: the tar contains **no `/.dockerenv`** — Docker's daemon fabricates that file inside every container at start, Apple Container does not. Tools that probe `/.dockerenv` to detect "am I inside a container" won't find it in filesystems exported from socktainer.
 - `docker run --restart` is honored (`no`, `always`, `unless-stopped`, `on-failure[:max-retries]`), matching moby's restart-manager behavior closely, including its quirks:
   - Backoff between restart attempts doubles on rapid successive crashes (100ms → up to 1 minute), but resets back to 100ms once the container has managed to stay up for at least 10 seconds.
-  - An explicit `docker stop` / `docker kill` only suppresses the next auto-restart for `unless-stopped`. `always` restarts the container anyway, and `on-failure` restarts whenever the exit code is non-zero — regardless of whether a human or a crash caused the exit. Use `unless-stopped` if you don't want a manual stop to be overridden.
-  - **Caveat:** the policy is enforced only by the running `socktainer` process — it does not survive a `socktainer` restart or host reboot, unlike real Docker's daemon-level reconciliation. `always`/`unless-stopped` containers are not automatically resumed on `socktainer` startup.
+  - A manual stop or kill suppresses every policy for the current run. After a daemon restart, `always` restores a previously started instance, `unless-stopped` preserves a manual stop, and stopped `on-failure` instances are restored when a durable nonzero exit code and retry allowance remain (including after a manual stop); instances stay stopped when the exit code or bounded retry budget is unavailable.
+  - Startup recovery uses durable instance identity and start evidence: running managed instances are adopted without another bootstrap, while stopped legacy instances lacking start evidence require an explicit start.
 
-- `docker update` supports **restart policies only** (`--restart`). CPU and memory limits cannot change after create — Apple Container runs each container in a VM whose resources are fixed at boot. Resource-only updates return an error; a restart-policy update combined with resource flags applies the policy and returns a warning for the ignored fields. Updated policies are stored durably, but the enforcement caveat above applies to them like any other restart policy.
+- `docker update` supports **restart policies only** (`--restart`). CPU and memory limits cannot change after create — Apple Container runs each container in a VM whose resources are fixed at boot. Resource-only updates return an error; a restart-policy update combined with resource flags applies the policy and returns a warning for the ignored fields. Updated policies are stored durably and, like create-time policies, are honored by startup recovery after a daemon restart.
 - `docker load` accepts tarballs from real Docker (plain, gzip or zstd compressed). Index entries whose blobs are not in the tarball are dropped on load — `docker save` on real Docker ships only the pulling platform's blobs while keeping the full multi-platform index, so only that platform is imported.
 - `docker save` works for images that were loaded from a tarball, and the `docker save | docker load` round-trip is supported. It fails with `ContentStore missing blob data` for **registry-pulled** images: Apple's Containerization pull stores the image's full multi-platform index but downloads only the local platform's blobs, and save exports the whole index ([platform limitation](https://github.com/apple/containerization)).
 - `docker rename` works only for containers that have **never been started**, which covers Compose recreation (it renames its new replacement before starting it). Apple Container has no rename and names a container by its id, so socktainer recreates the container under the new name, keeping its Docker ID. A container that has run keeps a writable root filesystem that recreating would lose, so renaming it returns `409 Conflict`.
@@ -472,6 +537,39 @@ services:
 > Compose projects running simultaneously with identically-named services
 > (e.g. both have a `db` service) will share the short-form alias — last
 > started wins. Use the qualified form (`db.myapp`) to resolve unambiguously.
+
+### DNS modes
+
+Socktainer resolves container names in one of two modes, selected at daemon start:
+
+| Mode | Flag | How it works |
+|---|---|---|
+| `socktainer-dns` (default) | `--dns-mode socktainer-dns` | One DNS forwarder container per named network; names are served by socktainer's in-process DNS server. |
+| `apple-dns` | `--dns-mode apple-dns` | No sidecars: names are registered as network aliases on each attachment and served by Apple Container's built-in DNS. |
+
+The mode can also be set via the `SOCKTAINER_DNS_MODE` environment variable
+(the flag takes precedence). `apple-dns` needs setup on the apple/container
+side; the daemon refuses to start until it is done. See apple/container's
+[networking guide](https://github.com/apple/container/blob/main/docs/networking.md)
+for the steps.
+
+In `apple-dns` mode:
+
+- A container's hostname, name and aliases on a named network become
+  `<label>.<network>.<domain>` unless they already end in a dot or the configured
+  `<domain>`. Search domains let containers reach each other by short name.
+- **Scaled Compose services**: the service name resolves to replica 1 only;
+  replicas ≥2 are reachable by their container name alone and never take over
+  the service name, even after replica 1 stops.
+- **Compose recreation fails**: any attempt by `docker compose up` to recreate a
+  container attached to a user-defined network will be rejected with a `409 Conflict`
+  "name already in use" error, even if the old container is stopped. Recreate via
+  `docker compose down && docker compose up`.
+- **`--internal` (host-only) networks get no DNS at all**: neither external nor
+  container names resolve. Use `--dns-mode socktainer-dns` (the default) when containers
+  on internal networks need name resolution.
+- **Unregistered short names can leak to your upstream DNS**: `socktainer-dns` mode
+  answers them locally; `apple-dns` mode forwards them to your normal resolver.
 
 ### Container-to-container connections fail with `EHOSTUNREACH`
 

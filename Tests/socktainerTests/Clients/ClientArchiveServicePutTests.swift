@@ -56,8 +56,12 @@ struct ClientArchiveServicePutTests {
         let snapshot = try makeContainerSnapshot(nativeId: "web", networks: [], labels: [:])
         let tarPath = try fixture.damagedTar()
 
-        await #expect(throws: ArchiveError.self) {
+        let error = await #expect(throws: ClientArchiveError.self) {
             try await fixture.service.putArchive(container: snapshot, path: "/", tarPath: tarPath, noOverwriteDirNonDir: false)
+        }
+        guard case .invalidArchive? = error else {
+            Issue.record("Expected an invalidArchive error")
+            return
         }
         let applied = try EXT4.EXT4Reader(blockDevice: FilePath(rootfs.path)).exists(FilePath("/before.txt"))
         #expect(!applied, "the entry before the damaged header must not be applied")
@@ -71,8 +75,12 @@ struct ClientArchiveServicePutTests {
         let snapshot = try makeContainerSnapshot(nativeId: "web", networks: [], labels: [:], status: .running)
         let tarPath = try fixture.damagedTar()
 
-        await #expect(throws: ArchiveError.self) {
+        let error = await #expect(throws: ClientArchiveError.self) {
             try await fixture.service.putArchive(container: snapshot, path: "/", tarPath: tarPath, noOverwriteDirNonDir: false)
+        }
+        guard case .invalidArchive? = error else {
+            Issue.record("Expected an invalidArchive error")
+            return
         }
     }
 }

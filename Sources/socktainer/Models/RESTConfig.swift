@@ -102,6 +102,8 @@ struct HostConfig: Content {
     let PidMode: String?
     let Isolation: String?
     let SecurityOpt: [String]?
+    let MaskedPaths: [String]?
+    let ReadonlyPaths: [String]?
     let StorageOpt: [String]?
     let CgroupParent: String?
     let VolumeDriver: String?
@@ -113,8 +115,6 @@ struct HostConfig: Content {
     let UsernsMode: String?
     let Sysctls: [String: String]?
     let ConsoleSize: [Int]?
-    let MaskedPaths: [String]?
-    let ReadonlyPaths: [String]?
     let CgroupnsMode: String?
 
     /// The route fills what the runtime actually knows (issue #17); every other
