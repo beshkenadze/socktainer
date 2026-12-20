@@ -591,7 +591,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         // Both pipes must be drained while the process runs: tar fills stdout with the archive and
         // blocks once the pipe buffer is full, so waiting for the exit first would deadlock.
         let stdoutReader = pipes.stdout!.read
-        let stdoutTask = Self.startArchiveIO { () -> Data in
+        let stdoutTask = Task.detached { () -> Data in
             defer { try? stdoutReader.close() }
             var collected = Data()
             while let chunk = try? stdoutReader.read(upToCount: 256 * 1024), !chunk.isEmpty {
@@ -599,7 +599,15 @@ struct ClientArchiveService: ClientArchiveProtocol {
             }
             return collected
         }
-        let stderrTask = Self.drainCapped(pipes.stderr!.read)
+        let stderrReader = pipes.stderr!.read
+        let stderrTask = Task.detached { () -> Data in
+            defer { try? stderrReader.close() }
+            var collected = Data()
+            while let chunk = try? stderrReader.read(upToCount: 4096), !chunk.isEmpty {
+                if collected.count < 16 * 1024 { collected.append(chunk) }
+            }
+            return collected
+        }
 
         let exitCode: Int32
         do {
@@ -666,7 +674,8 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
     /// Reading rootfs.ext4 while the guest VM writes to it is a volatile
     /// snapshot — the same guarantee moby gives when exporting a running
-    /// container's mounted layer. Large exports run on the archive I/O queue.
+    /// container's mounted layer. The export runs detached because it is
+    /// synchronous I/O that can take minutes for large filesystems.
     func exportRootfs(containerId: String) async throws -> URL {
         let rootfsPath = getRootfsPath(containerId: containerId)
         guard FileManager.default.fileExists(atPath: rootfsPath.path) else {
@@ -676,13 +685,10 @@ struct ClientArchiveService: ClientArchiveProtocol {
         let blockDevicePath = rootfsPath.path
         let archivePath = tarPath.path
         do {
-            let export = Self.startArchiveIO {
-                Result {
-                    let reader = try EXT4.EXT4Reader(blockDevice: FilePath(blockDevicePath))
-                    try reader.export(archive: FilePath(archivePath))
-                }
-            }
-            try await export.value.get()
+            try await Task.detached(priority: .utility) {
+                let reader = try EXT4.EXT4Reader(blockDevice: FilePath(blockDevicePath))
+                try reader.export(archive: FilePath(archivePath))
+            }.value
         } catch {
             try? FileManager.default.removeItem(at: tarPath)
             throw ClientArchiveError.operationFailed(message: "failed to read rootfs of \(containerId): \(error)")
@@ -1222,7 +1228,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         // collectOutput() is not used here because it reads unboundedly via
         // readDataToEndOfFile(); this capped reader prevents runaway memory growth.
         let stderrTask = Self.drainCapped(pipes.stderr!.read)
-        let stdoutTask = Self.startArchiveIO {
+        let stdoutTask = Task.detached {
             guard let limit = stdoutLimit, let reader = pipes.stdout?.read else { return nil as Data? }
             defer { try? reader.close() }
             return Self.readAll(reader, limit: limit)
@@ -1252,22 +1258,8 @@ struct ClientArchiveService: ClientArchiveProtocol {
         return (exitCode, stderrText, stdoutText, stdinError)
     }
 
-    private static let archiveIOQueue = DispatchQueue(label: "socktainer.archive.io", qos: .utility, attributes: .concurrent)
-
-    /// A pipe read can wait for the guest or a sibling pipe write. Keep that wait
-    /// on a concurrent Dispatch queue so stdout and stderr can drain independently.
-    private static func startArchiveIO<Value: Sendable>(_ operation: @escaping @Sendable () -> Value) -> Task<Value, Never> {
-        Task {
-            await withCheckedContinuation { continuation in
-                archiveIOQueue.async {
-                    continuation.resume(returning: operation())
-                }
-            }
-        }
-    }
-
     static func drainCapped(_ reader: FileHandle, limit: Int = 16 * 1024) -> Task<Data, Never> {
-        startArchiveIO {
+        Task.detached {
             defer { try? reader.close() }
             var collected = Data()
             while let chunk = try? reader.read(upToCount: 4096), !chunk.isEmpty {
@@ -1645,7 +1637,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         }
 
         let stdoutReader = pipes.stdout!.read
-        let stdoutTask = Self.startArchiveIO { () -> Data in
+        let stdoutTask = Task.detached { () -> Data in
             defer { try? stdoutReader.close() }
             var collected = Data()
             while let chunk = try? stdoutReader.read(upToCount: 1 << 16), !chunk.isEmpty {
