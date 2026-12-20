@@ -14,6 +14,7 @@ func configure(
     _ app: Application,
     location: RuntimeLocation? = nil,
     performsStartupHousekeeping: Bool = true,
+    restartRecovery: Bool = true,
     sharedRuntimes: Bool = false,
     dnsUpstreamCLI: String? = nil
 ) async throws {
@@ -230,7 +231,9 @@ func configure(
         // cannot delay binding the API socket, and bound it so a hung XPC call
         // cannot hold the event watcher back either.
         Task {
-            let recoveryFinished = await StartupHousekeeping.run(enabled: performsStartupHousekeeping, timeout: .seconds(30)) {
+            let recoveryFinished = await StartupHousekeeping.runRestartRecovery(
+                enabled: restartRecovery, ownsHousekeeping: performsStartupHousekeeping
+            ) {
                 await restoreContainerLifecycles(app, client: containerClient)
             }
             if !recoveryFinished {

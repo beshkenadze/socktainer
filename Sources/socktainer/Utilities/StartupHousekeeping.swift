@@ -19,6 +19,13 @@ enum StartupHousekeeping {
         return await runBounded(timeout: timeout, work)
     }
 
+    /// Recovery can restart containers and belongs to the instance that owns housekeeping.
+    static func runRestartRecovery(
+        enabled: Bool, ownsHousekeeping: Bool, _ work: @escaping @Sendable () async -> Void
+    ) async -> Bool {
+        await run(enabled: enabled && ownsHousekeeping, timeout: .seconds(30), work)
+    }
+
     /// Runs `work`, returning `true` if it finished within `timeout` and
     /// `false` if it was abandoned at the deadline.
     ///

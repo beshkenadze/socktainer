@@ -77,6 +77,24 @@ struct StartupHousekeepingTests {
         #expect(await counter.value() == 0)
     }
 
+    @Test("restart recovery requires both the recovery flag and housekeeping ownership", arguments: [false, true], [false, true])
+    func restartRecoveryRequiresBothFlags(enabled: Bool, ownsHousekeeping: Bool) async {
+        actor Invocations {
+            var count = 0
+
+            func record() { count += 1 }
+        }
+
+        let invocations = Invocations()
+        let finished = await StartupHousekeeping.runRestartRecovery(enabled: enabled, ownsHousekeeping: ownsHousekeeping) {
+            await invocations.record()
+        }
+
+        let count = await invocations.count
+        #expect(finished)
+        #expect(count == (enabled && ownsHousekeeping ? 1 : 0))
+    }
+
     @Test("work that finishes first cancels the deadline timer instead of leaving it asleep")
     func finishedWorkCancelsTimer() async {
         let timer = ParkedSleep()

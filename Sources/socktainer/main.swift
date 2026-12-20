@@ -29,6 +29,12 @@ struct CLIOptions: ParsableArguments {
     var startupHousekeeping: Bool = true
 
     @ArgumentParser.Flag(
+        name: .long, inversion: .prefixedNo,
+        help: "Recover containers according to their restart policies during startup housekeeping."
+    )
+    var restartRecovery: Bool = true
+
+    @ArgumentParser.Flag(
         name: .long,
         help:
             "Run eligible `docker run -i --rm` requests of the groups in ~/.containerstack/runtime-groups.json as sessions in shared containers. Off by default."
@@ -134,7 +140,7 @@ app.storage[DNSModeKey.self] = dnsMode
 do {
     try await configure(
         app, location: runtimeLocation, performsStartupHousekeeping: options.startupHousekeeping,
-        sharedRuntimes: options.sharedRuntimes, dnsUpstreamCLI: options.dnsUpstream)
+        restartRecovery: options.restartRecovery, sharedRuntimes: options.sharedRuntimes, dnsUpstreamCLI: options.dnsUpstream)
 } catch {
     // Report the reason and exit; an error thrown from top level would
     // otherwise abort the process with a Swift runtime trap.

@@ -223,6 +223,11 @@ context pointing at the machine's usual socket. Startup housekeeping remains
 enabled for custom sockets; pass `--no-startup-housekeeping` only when another
 bridge owns DNS-sidecar adoption and orphaned-network reaping for the runtime.
 
+Startup restart recovery defaults to `--restart-recovery`. Use
+`--no-restart-recovery` to skip container lifecycle recovery while keeping other
+housekeeping enabled. Passing `--no-startup-housekeeping` also skips restart
+recovery, even if `--restart-recovery` is set.
+
 
 ### Volume sync mode
 
