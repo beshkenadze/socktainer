@@ -49,6 +49,7 @@ enum ContainerRestartRecovery {
     static func recover(
         client: any ClientContainerProtocol,
         store: RestartPolicyOverrideStore = .shared,
+        exits: ContainerExitCodeStore = .shared,
         broadcaster: EventBroadcaster,
         dnsServer: SocktainerDNSServer? = nil,
         healthManager: HealthCheckManager? = nil,
@@ -107,10 +108,10 @@ enum ContainerRestartRecovery {
 
                 if container.status == .running {
                     try await store.recordObservedRunning(id: hexId)
-                    await ContainerExitCodeStore.shared.remove(id: container.id)
-                    await ContainerExitCodeStore.shared.remove(id: hexId)
+                    await exits.remove(id: container.id)
+                    await exits.remove(id: hexId)
                     let generation = await ContainerRestartState.shared.currentGeneration(id: container.id)
-                    let codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
+                    let codeGeneration = await exits.currentGeneration(id: container.id)
                     let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
                     let observedRecord = await store.lifecycle(id: hexId)
                     let manualStop = observedRecord?.manuallyStopped == true || observedRecord?.pendingAction == .stop
@@ -128,7 +129,7 @@ enum ContainerRestartRecovery {
                     }
                     report.waitTasks.append(
                         observeExistingProcess(
-                            nativeId: container.id, codeGeneration: codeGeneration,
+                            nativeId: container.id, codeGeneration: codeGeneration, exits: exits,
                             logger: logger, waitForExit: waitForExit
                         ))
                     report.adopted.append(hexId)
@@ -136,9 +137,9 @@ enum ContainerRestartRecovery {
                     continue
                 }
 
-                let exitCode = await MobyContainerStatus.recordedExitCode(for: container) ?? record?.lastExitCode
+                let exitCode = await exits.get(id: container.id, fallback: hexId) ?? record?.lastExitCode
                 if let reason = stoppedSkipReason(status: container.status, record: record, policy: policy, exitCode: exitCode) {
-                    await restoreStoppedExitCode(container: container, record: record)
+                    await restoreStoppedExitCode(container: container, record: record, exits: exits)
                     report.skipped.append(Skipped(id: hexId, reason: reason))
                     logger.debug("restart-recovery: skipped \(container.id): \(reason.rawValue)")
                     continue
@@ -150,9 +151,9 @@ enum ContainerRestartRecovery {
                 // the remaining window between this check and client.start is
                 // narrowed, not eliminated (the runtime call itself is not atomic).
                 let latestRecord = await store.lifecycle(id: hexId)
-                let latestExitCode = await MobyContainerStatus.recordedExitCode(for: container) ?? latestRecord?.lastExitCode
+                let latestExitCode = await exits.get(id: container.id, fallback: hexId) ?? latestRecord?.lastExitCode
                 if let reason = stoppedSkipReason(status: container.status, record: latestRecord, policy: policy, exitCode: latestExitCode) {
-                    await restoreStoppedExitCode(container: container, record: latestRecord)
+                    await restoreStoppedExitCode(container: container, record: latestRecord, exits: exits)
                     report.skipped.append(Skipped(id: hexId, reason: reason))
                     logger.info("restart-recovery: skipped \(container.id): \(reason.rawValue) (intent changed during recovery)")
                     continue
@@ -162,14 +163,17 @@ enum ContainerRestartRecovery {
                 // this interval, the next recovery will not invent a completed start.
                 await ContainerRestartState.shared.reset(id: container.id)
                 try await store.recordStartIntent(id: hexId)
-                let exits = ContainerExitCodeStore.shared
-                let previousExits = await exits.recoveryExitRecords(nativeId: container.id, hexId: hexId)
+                let previousExits = await exits.recoveryExitSnapshot(nativeId: container.id, hexId: hexId)
                 do {
-                    try await client.start(id: hexId, detachKeys: nil)
+                    try await ContainerExitCodeStore.$recoveryStart.withValue(previousExits.attempt) {
+                        try await client.start(id: hexId, detachKeys: nil)
+                    }
                 } catch {
-                    await exits.restoreMissing(previousExits)
-                    if previousExits.isEmpty {
-                        await restoreStoppedExitCode(container: container, record: latestRecord)
+                    if let current = try? await client.getContainer(id: container.id),
+                        current.status == .stopped,
+                        !ContainerStartRoute.blocksFailedStartRecording(current, original: container)
+                    {
+                        await exits.restoreAfterFailedRecoveryStart(previousExits, nativeId: container.id, legacyCode: latestRecord?.lastExitCode)
                     }
                     throw error
                 }
@@ -221,9 +225,9 @@ enum ContainerRestartRecovery {
     /// Repopulates `ContainerExitCodeStore` for a stopped container that recovery leaves
     /// down, so `docker inspect` (`ContainerInspectRoute`) and `docker wait` report the
     /// persisted exit code instead of `0`. Unknown sentinel codes (`< 0`) stay absent.
-    private static func restoreStoppedExitCode(container: ContainerSnapshot, record: RestartLifecycleRecord?) async {
+    private static func restoreStoppedExitCode(container: ContainerSnapshot, record: RestartLifecycleRecord?, exits: ContainerExitCodeStore) async {
         guard container.status == .stopped, let exitCode = record?.lastExitCode, exitCode >= 0 else { return }
-        await ContainerExitCodeStore.shared.restoreIfMissing(id: container.id, code: exitCode)
+        await exits.restoreIfMissing(id: container.id, code: exitCode)
     }
 
     private static func stoppedSkipReason(
@@ -283,7 +287,7 @@ enum ContainerRestartRecovery {
     }
 
     private static func observeExistingProcess(
-        nativeId: String, codeGeneration: Int,
+        nativeId: String, codeGeneration: Int, exits: ContainerExitCodeStore,
         logger: Logger, waitForExit: @escaping ExitWaiter
     ) -> Task<Void, Never> {
         Task {
@@ -303,11 +307,11 @@ enum ContainerRestartRecovery {
                 // by container name could observe a different run, so fail visibly.
                 // Cancellation also wakes the armed observer; otherwise its checked
                 // continuation would outlive the only producer that could resume it.
-                await ContainerExitCodeStore.shared.set(
+                await exits.set(
                     id: nativeId, code: ContainerExitCodeStore.waitFailureSentinel, generation: codeGeneration)
                 return
             }
-            await ContainerExitCodeStore.shared.set(id: nativeId, code: code, generation: codeGeneration)
+            await exits.set(id: nativeId, code: code, generation: codeGeneration)
 
         }
     }

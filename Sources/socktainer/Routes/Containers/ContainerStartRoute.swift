@@ -470,6 +470,13 @@ extension ContainerStartRoute {
         }
     }
 
+    static func blocksFailedStartRecording(_ current: ContainerSnapshot, original: ContainerSnapshot) -> Bool {
+        current.status == .running || current.id != original.id
+            || DockerContainerID.hexId(for: current) != DockerContainerID.hexId(for: original)
+            || ClusterNodeGuard.isNode(current)
+            || current.configuration.labels[SharedRuntimeLabels.sharedSocket] != nil
+    }
+
     /// What moby does after a failed start (of `/start`, `/restart` or a restart-policy
     /// restart): record the exit code, so a waiting client returns at once, and remove an
     /// `AutoRemove` container. Apple Container removes one only after it ran, so
@@ -503,11 +510,7 @@ extension ContainerStartRoute {
         let generation = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
         // An error the "already running" check missed can leave the container running.
         let current = try? await client.getContainer(id: container.id)
-        if let current,
-            current.status == .running || ClusterNodeGuard.isNode(current)
-                || current.configuration.labels[SharedRuntimeLabels.sharedSocket] != nil
-                || DockerContainerID.hexId(for: current) != hexId
-        {
+        if let current, Self.blocksFailedStartRecording(current, original: container) {
             await keep()
             return false
         }

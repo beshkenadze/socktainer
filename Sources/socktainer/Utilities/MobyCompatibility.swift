@@ -52,8 +52,7 @@ public enum MobyContainerStatus {
     }
 
     static func recordedExitCode(for container: ContainerSnapshot) async -> Int32? {
-        if let code = await ContainerExitCodeStore.shared.get(id: container.id) { return code }
-        return await ContainerExitCodeStore.shared.get(id: DockerContainerID.hexId(for: container))
+        await ContainerExitCodeStore.shared.get(id: container.id, fallback: DockerContainerID.hexId(for: container))
     }
 
     /// When the container finished, when any daemon lifetime observed it — the

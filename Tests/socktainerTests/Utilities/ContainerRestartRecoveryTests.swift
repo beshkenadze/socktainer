@@ -623,6 +623,76 @@ struct ContainerRestartRecoveryTests {
         await exits.remove(id: id)
         await ContainerRestartState.shared.reset(id: snapshot.id)
     }
+    @Test("A start that throws after reaching running cannot restore the preceding exit")
+    func runningAfterFailedRecoveryStartDoesNotRestore() async throws {
+        let snapshot = try recoverySnapshot(policy: "on-failure")
+        let hexId = DockerContainerID.hexId(for: snapshot)
+        let exits = ContainerExitCodeStore()
+        await exits.set(id: snapshot.id, code: 7)
+        await exits.set(id: hexId, code: 7)
+        let store = RestartPolicyOverrideStore()
+        try await store.recordStarted(id: hexId)
+        let client = RecoveryClient(snapshot: snapshot, exits: exits, startFailure: .running)
+
+        let first = await recover(client: client, store: store, exits: exits)
+        #expect(first.failed.map(\.id) == [hexId])
+        #expect(await exits.get(id: snapshot.id) == nil)
+        #expect(await exits.get(id: hexId) == nil)
+
+        await client.markStopped()
+        // The runtime subsequently stopped without a recorded exit code.
+        try await store.recordStarted(id: hexId)
+        let second = await recover(client: client, store: store, exits: exits)
+        #expect(second.skipped.first?.reason == .missingExitEvidence)
+        #expect(await client.startCount == 1)
+    }
+
+    @Test("A delete during recovery leaves neither exit key on disk", arguments: [false, true])
+    func deletionDuringRecoveryDoesNotRestore(staleLookup: Bool) async throws {
+        let snapshot = try recoverySnapshot(policy: "always")
+        let hexId = DockerContainerID.hexId(for: snapshot)
+        let directory = try temporaryRecoveryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let exits = ContainerExitCodeStore()
+        await exits.configure(storageDirectory: directory)
+        await exits.set(id: snapshot.id, code: 7)
+        await exits.set(id: hexId, code: 7)
+        let store = RestartPolicyOverrideStore()
+        try await store.recordStarted(id: hexId)
+        let client = RecoveryClient(snapshot: snapshot, exits: exits, startFailure: .deleted(staleLookup: staleLookup))
+
+        let report = await recover(client: client, store: store, exits: exits)
+        #expect(report.failed.map(\.id) == [hexId])
+        let data = try Data(contentsOf: directory.appendingPathComponent("socktainer-container-exit-codes.json"))
+        let persisted = try JSONDecoder().decode([String: ContainerExitCodeStore.ExitRecord].self, from: data)
+        #expect(persisted[snapshot.id] == nil)
+        #expect(persisted[hexId] == nil)
+    }
+
+    @Test("A single exit key is restored only if both generations still belong to the attempted start", arguments: [false, true], [false, true])
+    func recoveryWithOneExitKey(hexOnly: Bool, newerStart: Bool) async throws {
+        let snapshot = try recoverySnapshot(policy: "always")
+        let hexId = DockerContainerID.hexId(for: snapshot)
+        let exits = ContainerExitCodeStore()
+        let recordedKey = hexOnly ? hexId : snapshot.id
+        let otherKey = hexOnly ? snapshot.id : hexId
+        await exits.set(id: recordedKey, code: 7)
+        let finished = try #require(await exits.finishTime(id: recordedKey))
+        let store = RestartPolicyOverrideStore()
+        try await store.recordStarted(id: hexId)
+        let client = RecoveryClient(
+            snapshot: snapshot, failStart: true, exits: exits,
+            startFailure: newerStart ? .superseded(key: otherKey) : nil
+        )
+
+        let report = await recover(client: client, store: store, exits: exits)
+        #expect(report.failed.map(\.id) == [hexId])
+        for key in [snapshot.id, hexId] {
+            #expect(await exits.get(id: key) == (newerStart ? nil : 7))
+            #expect(await exits.finishTime(id: key) == (newerStart ? nil : finished))
+        }
+    }
+
 }
 
 private func inspectExitCodeViaRoute(client: any ClientContainerProtocol, id: String) async throws -> Int {
@@ -643,10 +713,11 @@ private func inspectExitCodeViaRoute(client: any ClientContainerProtocol, id: St
 private func recover(
     client: any ClientContainerProtocol, store: RestartPolicyOverrideStore,
     broadcaster: EventBroadcaster = EventBroadcaster(),
+    exits: ContainerExitCodeStore = .shared,
     waitForExit: @escaping ContainerRestartRecovery.ExitWaiter = { _ in throw RecoveryTestError.unexpectedWait }
 ) async -> ContainerRestartRecovery.Report {
     await ContainerRestartRecovery.recover(
-        client: client, store: store, broadcaster: broadcaster,
+        client: client, store: store, exits: exits, broadcaster: broadcaster,
         logger: Logger(label: "restart-recovery-test"), waitForExit: waitForExit
     )
 }
@@ -709,28 +780,51 @@ private actor RecoveryExitGate {
 }
 
 private actor RecoveryClient: ClientContainerProtocol {
+    enum StartFailure {
+        case running
+        case deleted(staleLookup: Bool)
+        case superseded(key: String)
+    }
+
+    private let exits: ContainerExitCodeStore
+    private let startFailure: StartFailure?
+    private var gone = false
     private var snapshot: ContainerSnapshot
     private let listedSnapshot: ContainerSnapshot
     private let failStart: Bool
     private(set) var startCount = 0
 
-    init(snapshot: ContainerSnapshot, listedSnapshot: ContainerSnapshot? = nil, failStart: Bool = false) {
+    init(
+        snapshot: ContainerSnapshot, listedSnapshot: ContainerSnapshot? = nil, failStart: Bool = false,
+        exits: ContainerExitCodeStore = .shared, startFailure: StartFailure? = nil
+    ) {
+        self.exits = exits
+        self.startFailure = startFailure
         self.snapshot = snapshot
         self.listedSnapshot = listedSnapshot ?? snapshot
         self.failStart = failStart
     }
 
     func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [listedSnapshot] }
-    func getContainer(id: String) async throws -> ContainerSnapshot? { snapshot }
+    func getContainer(id: String) async throws -> ContainerSnapshot? { gone ? nil : snapshot }
     nonisolated func enforceContainerRunning(container: ContainerSnapshot) throws {}
     func prepareForStart(container: ContainerSnapshot) async throws {}
     func start(id: String, detachKeys: String?) async throws {
         startCount += 1
-        await ContainerExitCodeStore.shared.remove(id: snapshot.id)
-        await ContainerExitCodeStore.shared.remove(id: DockerContainerID.hexId(for: snapshot))
-        if failStart { throw RecoveryTestError.startFailed }
+        await exits.clearForStart(nativeId: snapshot.id, hexId: DockerContainerID.hexId(for: snapshot))
+        switch startFailure {
+        case .running: snapshot.status = .running
+        case .deleted(let staleLookup):
+            await exits.remove(id: snapshot.id)
+            await exits.remove(id: DockerContainerID.hexId(for: snapshot))
+            gone = !staleLookup
+        case .superseded(let key): await exits.clearForStart(nativeId: key, hexId: key)
+        case nil: break
+        }
+        if failStart || startFailure != nil { throw RecoveryTestError.startFailed }
         snapshot.status = .running
     }
+    func markStopped() { snapshot.status = .stopped }
     func stop(id: String, signal: String?, timeout: Int?) async throws {}
     func restart(id: String, signal: String?, timeout: Int?) async throws {}
     func kill(id: String, signal: String?) async throws {}

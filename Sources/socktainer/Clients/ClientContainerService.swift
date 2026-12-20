@@ -58,6 +58,7 @@ actor ContainerExitCodeStore {
     }
 
     private var generations: [String: Int] = [:]
+    private var startClears: [String: UUID] = [:]
     /// The code `remove` cleared for a start, which a failed start may keep (`recordFailedStart`).
     private var cleared: [String: Int32] = [:]
 
@@ -80,6 +81,7 @@ actor ContainerExitCodeStore {
 
     private func set(id: String, record: ExitRecord) {
         records[id] = record
+        startClears.removeValue(forKey: id)
         let code = record.code
         persist()
         cleared.removeValue(forKey: id)
@@ -97,19 +99,48 @@ actor ContainerExitCodeStore {
         }
     }
 
-    func recoveryExitRecords(nativeId: String, hexId: String) -> [String: ExitRecord] {
-        let native = records[nativeId]
-        let hex = records[hexId]
-        guard let fallback = native ?? hex else { return [:] }
-        var result = [nativeId: native ?? fallback]
-        result[hexId] = hex ?? fallback
-        return result
+    @TaskLocal static var recoveryStart: UUID?
+
+    struct RecoveryExitSnapshot: Sendable {
+        let attempt: UUID
+        fileprivate let records: [String: ExitRecord]
+        fileprivate let generations: [String: Int]
     }
 
-    func restoreMissing(_ previous: [String: ExitRecord]) {
-        for (id, record) in previous where records[id] == nil {
+    func recoveryExitSnapshot(nativeId: String, hexId: String) -> RecoveryExitSnapshot {
+        let ids = Set([nativeId, hexId])
+        let fallback = records[nativeId] ?? records[hexId]
+        return RecoveryExitSnapshot(
+            attempt: UUID(),
+            records: ids.reduce(into: [:]) { $0[$1] = records[$1] ?? fallback },
+            generations: ids.reduce(into: [:]) { $0[$1] = currentGeneration(id: $1) }
+        )
+    }
+
+    func restoreAfterFailedRecoveryStart(_ snapshot: RecoveryExitSnapshot, nativeId: String, legacyCode: Int32?) {
+        guard
+            snapshot.generations.allSatisfy({ id, before in
+                let current = currentGeneration(id: id)
+                return current == before || (current == before + 1 && startClears[id] == snapshot.attempt)
+            })
+        else { return }
+
+        for (id, record) in snapshot.records where records[id] == nil {
             set(id: id, record: record)
         }
+        if snapshot.records.isEmpty, let legacyCode, legacyCode >= 0 {
+            restoreIfMissing(id: nativeId, code: legacyCode)
+        }
+    }
+
+    /// A recovery attempt can undo its own clear. A delete or another lifecycle change cannot be undone.
+    @discardableResult
+    func clearForStart(nativeId: String, hexId: String) -> Int {
+        for id in Set([nativeId, hexId]) {
+            remove(id: id)
+            startClears[id] = Self.recoveryStart
+        }
+        return currentGeneration(id: nativeId)
     }
 
     func restoreIfMissing(id: String, code: Int32) {
@@ -145,6 +176,10 @@ actor ContainerExitCodeStore {
         records[id]?.code
     }
 
+    func get(id: String, fallback: String) -> Int32? {
+        records[id]?.code ?? records[fallback]?.code
+    }
+
     /// For `condition=next-exit`: the generation of a code already recorded when the wait
     /// begins, which belongs to an earlier run; nil when none is recorded.
     func nextExitBaseline(id: String) -> Int? {
@@ -159,6 +194,7 @@ actor ContainerExitCodeStore {
     }
 
     func remove(id: String) {
+        startClears.removeValue(forKey: id)
         if let code = records.removeValue(forKey: id)?.code { cleared[id] = code }
         generations[id, default: 0] += 1
         persist()
@@ -167,6 +203,7 @@ actor ContainerExitCodeStore {
     /// Drops everything recorded for `id`: a new container reusing a deleted one's name gets
     /// its native id, and must not report that container's exit code.
     func forget(id: String) {
+        startClears.removeValue(forKey: id)
         records.removeValue(forKey: id)
         persist()
         cleared.removeValue(forKey: id)
@@ -688,10 +725,7 @@ struct ClientContainerService: ClientContainerProtocol {
             // the native id and the Docker-shaped hex id, and readers fall back from one to the
             // other — leaving the hex entry behind let a restarted container report its previous
             // run's exit code until the new one finished.
-            await ContainerExitCodeStore.shared.remove(id: container.id)
-            // The attach monitor also records under the hex id, so a next-exit wait by it needs a new generation too.
-            await ContainerExitCodeStore.shared.remove(id: hexContainerId)
-            codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
+            codeGeneration = await ContainerExitCodeStore.shared.clearForStart(nativeId: container.id, hexId: hexContainerId)
             try await ExtraHostsFile.refresh(containerId: container.id)
             try await process.start()
             try? await RestartPolicyOverrideStore.shared.recordStarted(id: hexContainerId)
