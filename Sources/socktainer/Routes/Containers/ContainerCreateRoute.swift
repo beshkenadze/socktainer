@@ -584,7 +584,7 @@ extension ContainerCreateRoute {
             var resolvedMounts: [Filesystem] = []
             // Named volumes worth a copy-up, collected here and populated once the
             // container exists: the image's contents are only reachable from it.
-            var copyUpCandidates: [(source: String, destination: String)] = []
+            var copyUpCandidates: [(name: String, source: String, destination: String)] = []
 
             // Docker creates missing bind-mount source directories on the host automatically.
             // Parser.mounts() validates that the source path exists and throws if not, so we
@@ -733,19 +733,6 @@ extension ContainerCreateRoute {
                             createdAnonymousVolumes.append(volume.name)
                         }
 
-                        // Strip /lost+found when PGDATA is set (any value) — that
-                        // reliably signals a Postgres container, and named volumes are
-                        // always mounted at their root so /lost+found is always reachable.
-                        // An empty volume is rebuilt by the copy-up below, which drops
-                        // /lost+found as part of it; reformatting here would be undone.
-                        if VolumeImageCleaner.isPostgresDataVolume(mergedEnv: mergedEnv),
-                            volume.format == "ext4",
-                            VolumeImageCleaner.isEnabled(labels: volume.labels),
-                            !VolumeCopyUp.isEmpty(volumeImagePath: volume.source)
-                        {
-                            VolumeImageCleaner.removeLostFound(imagePath: volume.source, logger: req.logger)
-                        }
-
                         // Per-volume sync label wins; fall back to global --volume-sync (default: nosync).
                         let syncMode =
                             volume.labels[Filesystem.SyncMode.socktainerLabel]
@@ -761,7 +748,7 @@ extension ContainerCreateRoute {
                             sync: syncMode
                         )
                         if volume.format == "ext4" {
-                            copyUpCandidates.append((source: volume.source, destination: parsed.destination))
+                            copyUpCandidates.append((name: volume.name, source: volume.source, destination: parsed.destination))
                         }
                         resolvedMounts.append(volumeMount)
                     }
@@ -852,7 +839,8 @@ extension ContainerCreateRoute {
                     await ContainerExitCodeStore.shared.forget(id: containerConfiguration.id)
                     container = try await containerClient.get(id: containerConfiguration.id)
                     req.logger.debug("Container created successfully with ID: \(container.id)")
-                    ContainerCreateRoute.populateEmptyVolumes(copyUpCandidates, for: container, logger: req.logger)
+                    await ContainerCreateRoute.populateEmptyVolumes(
+                        copyUpCandidates, for: container, logger: req.logger, listContainers: { try await containerClient.list() })
                 } catch {
                     req.logger.error("Failed to create container: \(error)")
                     // Docker Engine answers a duplicate name with 409 Conflict. Clients such as Testcontainers
@@ -1151,18 +1139,38 @@ extension ContainerCreateRoute {
     /// always before it starts. Best-effort: a volume that cannot be prepared is
     /// left as it was rather than failing the creation.
     static func populateEmptyVolumes(
-        _ candidates: [(source: String, destination: String)],
+        _ candidates: [(name: String, source: String, destination: String)],
         for container: ContainerSnapshot,
-        logger: Logger
-    ) {
+        logger: Logger,
+        appSupport: URL = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container"),
+        listContainers: () async throws -> [ContainerSnapshot]
+    ) async {
         guard !candidates.isEmpty else { return }
-        let appSupport = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container")
         guard
             let rootfs = VolumeCopyUp.imageFilesystem(
                 containerId: container.id, appSupportPath: appSupport)
         else { return }
 
-        for candidate in candidates where VolumeCopyUp.isEmpty(volumeImagePath: candidate.source) {
+        let containers: [ContainerSnapshot]
+        do {
+            containers = try await listContainers()
+        } catch {
+            logger.warning("[volume-copyup] skipping copy-up: could not list containers: \(error)")
+            return
+        }
+
+        let otherMounts = containers.filter { $0.id != container.id }.flatMap { $0.configuration.mounts }
+        let volumeNames = Set(otherMounts.compactMap(\.volumeName))
+        func imagePath(_ path: String) -> String {
+            URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        }
+        let volumeSources = Set(otherMounts.filter(\.isBlock).map { imagePath($0.source) })
+
+        for candidate in candidates {
+            guard !volumeNames.contains(candidate.name),
+                !volumeSources.contains(imagePath(candidate.source)),
+                VolumeCopyUp.isEmpty(volumeImagePath: candidate.source)
+            else { continue }
             do {
                 try VolumeCopyUp.populate(
                     volumeImagePath: candidate.source,

@@ -330,13 +330,10 @@ service's environment or run `socktainer` manually.
 
 ### Volume compatibility — Postgres
 
-Apple Container's EXT4 volumes always contain `/lost+found`, which causes
-`initdb` to fail with "directory exists but is not empty". Socktainer
-automatically removes it when a Postgres container is created, before
-`initdb` runs.
-
-**Opt out** — set `SOCKTAINER_CLEAN_VOLUMES=false` globally, or label a
-specific volume with `socktainer.clean-volumes=false`.
+Apple Container creates EXT4 volumes with a `/lost+found` directory. When
+Socktainer prepares an empty volume during copy-up, it removes this directory
+from the replacement image so Postgres can initialize its data directory.
+Socktainer skips copy-up for volumes already named by another container.
 
 ### Loopback URLs in environment variables
 

@@ -24,12 +24,24 @@ enum VolumeCopyUp {
     /// always carries. Copy-up applies to empty volumes only: Docker leaves a
     /// volume that already has contents alone.
     static func isEmpty(volumeImagePath: String) -> Bool {
-        guard let reader = try? EXT4.EXT4Reader(blockDevice: FilePath(volumeImagePath)),
-            let entries = try? reader.listDirectory(FilePath("/"))
-        else {
-            return false
-        }
-        return entries.allSatisfy { $0 == "." || $0 == ".." || $0 == "lost+found" }
+        guard let reader = try? EXT4.EXT4Reader(blockDevice: FilePath(volumeImagePath)) else { return false }
+        let superblock = reader.superBlock
+        // The reader needs extents and addresses blocks with 32-bit block numbers.
+        // Allow filetype, extents, 64bit, flex_bg, csum_seed, largedir and casefold.
+        // Reject other incompatible formats, including images needing journal replay.
+        let readableIncompat: UInt32 = 0x2 | 0x40 | 0x80 | 0x200 | 0x2000 | 0x4000 | 0x2_0000
+        guard superblock.state == 1, superblock.featureIncompat & 0x40 != 0,
+            superblock.featureIncompat & ~readableIncompat == 0, superblock.blocksCountHigh == 0,
+            let entries = try? reader.listDirectory(FilePath("/")),
+            entries.allSatisfy({ $0 == "." || $0 == ".." || $0 == "lost+found" })
+        else { return false }
+
+        guard entries.contains("lost+found") else { return true }
+        let lostFound = FilePath("/lost+found")
+        guard let (_, inode) = try? reader.stat(lostFound, followSymlinks: false), inode.isDirectory,
+            let recovered = try? reader.listDirectory(lostFound)
+        else { return false }
+        return recovered.allSatisfy { $0 == "." || $0 == ".." }
     }
 
     /// Where the image's filesystem lives for a container that has been created
@@ -113,6 +125,8 @@ enum VolumeCopyUp {
         try formatter.unlink(path: FilePath("/lost+found"))
         try formatter.close()
 
+        // The source copy can take time. Leave the old image alone if it no longer looks empty.
+        guard isEmpty(volumeImagePath: volumeImagePath) else { return }
         _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging)
         completed = true
     }

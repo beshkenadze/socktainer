@@ -1,3 +1,4 @@
+import ContainerResource
 import ContainerizationArchive
 import ContainerizationEXT4
 import Foundation
@@ -28,6 +29,63 @@ final class VolumeCopyUpTests {
             sourcePath: "/data", logger: logger)
 
         #expect(!VolumeCopyUp.isEmpty(volumeImagePath: fixture.volume.path))
+    }
+
+    @Test("copy-up preserves recovered files inside lost+found")
+    func lostAndFoundContentsAreData() throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        let formatter = try EXT4.Formatter(FilePath(fixture.volume.path), blockSize: 4096, minDiskSize: 8 * 1024 * 1024)
+        try fixture.writeFile(formatter, "/lost+found/recovered", "recovered", mode: 0o600)
+        try formatter.close()
+        #expect(!VolumeCopyUp.isEmpty(volumeImagePath: fixture.volume.path))
+    }
+
+    @Test(
+        "copy-up rejects an unclean superblock and unsupported incompatible features",
+        arguments: [(UInt64(0x3A), UInt8(0)), (UInt64(0x63), UInt8(0x80))])
+    func unsafeSuperblockIsNotEmpty(offset: UInt64, value: UInt8) throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        try fixture.makeVolume()
+        let handle = try FileHandle(forWritingTo: fixture.volume)
+        try handle.seek(toOffset: 1024 + offset)
+        try handle.write(contentsOf: Data([value]))
+        try handle.close()
+        #expect(!VolumeCopyUp.isEmpty(volumeImagePath: fixture.volume.path))
+    }
+
+    @Test("create leaves an image named by another container untouched", arguments: [RuntimeStatus.running, .stopped], [false, true])
+    func createSkipsVolumeNamedByAnotherContainer(status: RuntimeStatus, matchByName: Bool) async throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        try fixture.makeVolume()
+        try fixture.makeRootfs { formatter in
+            try formatter.create(path: FilePath("/data"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o755))
+            try fixture.writeFile(formatter, "/data/seed", "seed", mode: 0o600)
+        }
+        let created = try makeContainerSnapshot(nativeId: "created", networks: [], labels: [:])
+        let configuration = fixture.directory.appendingPathComponent("containers/created/runtime-configuration.json")
+        try FileManager.default.createDirectory(at: configuration.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: ["containerRootFilesystem": ["source": fixture.rootfs.path]]).write(to: configuration)
+        var existing = try makeContainerSnapshot(nativeId: "existing", networks: [], labels: [:], status: status)
+        existing.configuration.mounts = [
+            .volume(
+                name: matchByName ? "volume" : "alias", format: "ext4",
+                source: matchByName ? fixture.volume.path + ".other" : fixture.volume.path,
+                destination: "/other", options: [], sync: .nosync
+            )
+        ]
+        let before = try FileManager.default.attributesOfItem(atPath: fixture.volume.path)[.systemFileNumber] as? NSNumber
+        await ContainerCreateRoute.populateEmptyVolumes(
+            [(name: "volume", source: fixture.volume.path, destination: "/data")],
+            for: created, logger: logger, appSupport: fixture.directory, listContainers: { [created, existing] }
+        )
+        let after = try FileManager.default.attributesOfItem(atPath: fixture.volume.path)[.systemFileNumber] as? NSNumber
+        #expect(after == before)
+        let reader = try EXT4.EXT4Reader(blockDevice: FilePath(fixture.volume.path))
+        #expect(!reader.exists(FilePath("/seed")))
+        #expect(reader.exists(FilePath("/lost+found")))
     }
 
     @Test("contents, ownership and permissions arrive at the volume root")
@@ -336,5 +394,22 @@ private final class CountingStream: ReadableStream {
         let read = base.read(buffer, maxLength: maxLength)
         if read > 0 { counter.increment() }
         return read
+    }
+}
+
+/// What a rebuild of a volume image has to leave as it was, read straight from the superblock.
+private struct VolumeImageLayout: Equatable {
+    let hasJournal: Bool
+    let mountOptions: UInt32
+    let journalSize: UInt64
+    let fileSize: UInt64
+
+    init(_ image: URL) throws {
+        let superBlock = try EXT4.EXT4Reader(blockDevice: FilePath(image.path)).superBlock
+        hasJournal = superBlock.featureCompat & 0x4 != 0
+        mountOptions = superBlock.defaultMountOpts
+        journalSize = UInt64(superBlock.journalBlocks.15) << 32 | UInt64(superBlock.journalBlocks.16)
+        let attributes = try FileManager.default.attributesOfItem(atPath: image.path)
+        fileSize = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
     }
 }
