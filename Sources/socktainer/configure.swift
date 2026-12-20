@@ -65,6 +65,7 @@ func configure(
     try await RestartPolicyOverrideStore.shared.configure(storageDirectory: appleContainerAppSupportUrl)
     await ContainerExitCodeStore.shared.configure(storageDirectory: appleContainerAppSupportUrl)
     ContainerRunHistory.configure(storageDirectory: appleContainerAppSupportUrl)
+    AppleContainerTimestampResolver.configure(appRoot: appleContainerAppSupportUrl)
     await PreStartInjectionStore.shared.configure(storageDirectory: appleContainerAppSupportUrl, logger: app.logger)
     let imageClient = ClientImageService(containerSystemConfig: systemConfig)
     let healthCheckClient = ClientHealthCheckService()

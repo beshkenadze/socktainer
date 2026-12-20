@@ -42,8 +42,8 @@ struct SharedRuntimeContainerRecord: Sendable, Equatable {
 
 /// The runtime operations of shared runtime groups. Tests use a fake.
 protocol SharedRuntimeClient: Sendable {
-    /// Creates the container and starts its init process, `cs-session pause`.
-    func createSharedContainer(_ spec: SharedContainerSpec) async throws
+    /// Creates the container and starts its init process, `cs-session pause`, which it returns.
+    func createSharedContainer(_ spec: SharedContainerSpec) async throws -> SharedRuntimeSessionProcess
     /// Stops and deletes the container. A container that is already gone is not an error.
     func removeSharedContainer(nativeID: String) async throws
     /// Deletes the container at once, also when it runs: the shutdown of the bridge has no time
@@ -63,8 +63,8 @@ protocol SharedRuntimeClient: Sendable {
     func isRunning(nativeID: String) async -> Bool
 }
 
-/// A session process in the runtime.
+/// A process in the runtime: the init process of a shared container, or a session.
 protocol SharedRuntimeSessionProcess: Sendable {
-    /// The exit code of the launcher, which is the exit code of the program (spec §3.3).
+    /// The exit code of the launcher, which for a session is the exit code of the program (spec §3.3).
     func wait() async throws -> Int32
 }

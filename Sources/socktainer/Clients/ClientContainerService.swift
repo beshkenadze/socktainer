@@ -299,6 +299,13 @@ actor ContainerExitCodeStore {
         }
     }
 
+    /// Records the exit of a container's init process under its native id, once `wait` answers.
+    /// Records the code only while `generation` is still the active run for `id`.
+    static func recordExit(id: String, generation: Int, logger: Logger? = nil, wait: () async throws -> Int32) async {
+        let code = await resolveExitCode(logger: logger, wait: wait)
+        await shared.set(id: id, code: code, generation: generation)
+    }
+
     private func persist() {
         guard let fileURL else { return }
         do {
@@ -756,12 +763,11 @@ struct ClientContainerService: ClientContainerProtocol {
         let containerId = container.id
         let exitLogger = Logger(label: "socktainer.exitcode")
         Task.detached {
-            let code = await ContainerExitCodeStore.resolveExitCode(logger: exitLogger) {
-                try await process.wait()
-            }
             // A newer run of this container may have started while the wait was in
             // flight; its exit code must not be clobbered by this run's late one.
-            await ContainerExitCodeStore.shared.set(id: containerId, code: code, generation: codeGeneration)
+            await ContainerExitCodeStore.recordExit(id: containerId, generation: codeGeneration, logger: exitLogger) {
+                try await process.wait()
+            }
         }
     }
 

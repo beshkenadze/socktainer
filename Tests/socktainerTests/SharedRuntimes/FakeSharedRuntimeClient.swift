@@ -37,7 +37,7 @@ actor FakeSharedRuntimeClient: SharedRuntimeClient {
 
     func configure(_ change: @Sendable (isolated FakeSharedRuntimeClient) -> Void) { change(self) }
 
-    func createSharedContainer(_ spec: SharedContainerSpec) async throws {
+    func createSharedContainer(_ spec: SharedContainerSpec) async throws -> SharedRuntimeSessionProcess {
         state.created.append(spec)
         state.createsInFlight += 1
         changed()
@@ -45,7 +45,18 @@ actor FakeSharedRuntimeClient: SharedRuntimeClient {
         state.createsInFlight -= 1
         changed()
         if failCreates { throw Failure.injected }
+        let initProcess = Program(
+            sessionID: "init", containerID: spec.name,
+            process: SharedRuntimeProcess(
+                executable: ContainerSharedRuntimeClient.launcherGuestPath, arguments: ["pause"], environment: [],
+                workingDirectory: "/", user: .id(uid: 0, gid: 0)),
+            tmpDirectory: "", stdio: [])
+        initProcesses[spec.name] = initProcess
+        return initProcess
     }
+
+    /// The init process of each shared container, by native ID.
+    private(set) var initProcesses: [String: Program] = [:]
 
     func deleteSharedContainerNow(nativeID: String) async throws {
         state.removesInFlight += 1
@@ -53,6 +64,7 @@ actor FakeSharedRuntimeClient: SharedRuntimeClient {
         if holdRemoves { await withCheckedContinuation { heldRemoves.append($0) } }
         state.removesInFlight -= 1
         state.deletedNow.append(nativeID)
+        initProcesses[nativeID]?.exit(0)
         records.removeAll { $0.nativeID == nativeID }
         changed()
     }
@@ -69,6 +81,7 @@ actor FakeSharedRuntimeClient: SharedRuntimeClient {
             throw Failure.injected
         }
         state.removed.append(nativeID)
+        initProcesses[nativeID]?.exit(0)
         records.removeAll { $0.nativeID == nativeID }
         changed()
     }

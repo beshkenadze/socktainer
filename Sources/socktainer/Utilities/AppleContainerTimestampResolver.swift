@@ -1,12 +1,18 @@
 import ContainerResource
 import Foundation
+import Synchronization
 
 enum AppleContainerTimestampResolver {
     static let legacyCreationTimestampLabel = "io.github.socktainer.creation-timestamp"
 
-    static let appSupportURL = URL(
-        fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container"
-    )
+    private static let root = Mutex<URL>(RuntimeLocation.defaultAppRoot())
+
+    /// `appRoot` is the runtime root this bridge reads, the parent of `containers/`.
+    static func configure(appRoot: URL) {
+        root.withLock { $0 = appRoot }
+    }
+
+    static var appSupportURL: URL { root.withLock { $0 } }
     private static let epoch = Date(timeIntervalSince1970: 0)
 
     /// Docker's representation of a timestamp that was never set (Go's zero `time.Time`).

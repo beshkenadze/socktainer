@@ -62,6 +62,8 @@ actor SharedRuntimeManager {
     private var slots: [Slot: Entry] = [:]
     private var sessionSlots: [String: Slot] = [:]
     private var stopping: Set<String> = []
+    /// The tasks that record the exit of each shared container's init process.
+    private var exitRecorders: [String: Task<Void, Never>] = [:]
     private var shuttingDown = false
     private(set) var joinsInProgress = 0
 
@@ -153,6 +155,7 @@ actor SharedRuntimeManager {
         for id in leftovers {
             do {
                 try await client.removeSharedContainer(nativeID: id)
+                await ContainerExitCodeStore.shared.remove(id: id)
             } catch {
                 failed.append(id)
             }
@@ -185,8 +188,19 @@ actor SharedRuntimeManager {
             let spec = SharedContainerSpec.make(
                 group: group, key: key, socketPath: socketPath, image: image.description, platform: image.platform,
                 launcherDirectory: try await launcherDirectory(), suffix: suffix)
-            try await client.createSharedContainer(spec)
+            let generation = await ContainerExitCodeStore.shared.currentGeneration(id: spec.name)
+            let initProcess = try await client.createSharedContainer(spec)
+            await self.recordExit(of: spec.name, initProcess, generation: generation)
             return SharedContainer(nativeID: spec.name, dockerID: spec.dockerID, group: group, key: key)
+        }
+    }
+
+    /// Without the record, a stopped shared container reads as an unknown exit (-1) even when the
+    /// runtime reported its init process's real code.
+    /// A code that arrives after the container was removed belongs to a dropped generation and is ignored.
+    private func recordExit(of nativeID: String, _ initProcess: SharedRuntimeSessionProcess, generation: Int) {
+        exitRecorders[nativeID] = Task.detached {
+            await ContainerExitCodeStore.recordExit(id: nativeID, generation: generation) { try await initProcess.wait() }
         }
     }
 
@@ -272,7 +286,14 @@ actor SharedRuntimeManager {
     /// A container that could not be removed stays in `stopping`: no session joins it, and the
     /// cleanup at the next start of the bridge removes it by its socket label.
     private func stopFinished(_ id: String, removed: Bool) {
-        if removed { stopping.remove(id) }
+        guard removed else { return }
+        stopping.remove(id)
+        if let recorder = exitRecorders.removeValue(forKey: id) {
+            Task {
+                await recorder.value
+                await ContainerExitCodeStore.shared.remove(id: id)
+            }
+        }
     }
 
     func stoppingContainers() -> Set<String> { stopping }

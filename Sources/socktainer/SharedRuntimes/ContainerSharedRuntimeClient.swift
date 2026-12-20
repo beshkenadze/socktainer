@@ -13,7 +13,7 @@ struct ContainerSharedRuntimeClient: SharedRuntimeClient {
 
     let logger: Logger
 
-    func createSharedContainer(_ spec: SharedContainerSpec) async throws {
+    func createSharedContainer(_ spec: SharedContainerSpec) async throws -> SharedRuntimeSessionProcess {
         let process = ProcessConfiguration(
             executable: Self.launcherGuestPath,
             arguments: ["pause"],
@@ -42,7 +42,7 @@ struct ContainerSharedRuntimeClient: SharedRuntimeClient {
         }
 
         let finalConfiguration = configuration
-        try await VMLifecycleAdmission.shared.withSlot {
+        return try await VMLifecycleAdmission.shared.withSlot {
             let client = ContainerClient()
             let kernel = try await ClientKernel.getDefaultKernel(for: .current)
             try await client.create(configuration: finalConfiguration, options: .default, kernel: kernel)
@@ -52,6 +52,7 @@ struct ContainerSharedRuntimeClient: SharedRuntimeClient {
                 let initProcess = try await client.bootstrap(id: spec.name, stdio: io.stdio)
                 try await initProcess.start()
                 try io.closeAfterStart()
+                return ClientSessionProcess(process: initProcess)
             } catch {
                 try? await client.stop(id: spec.name)
                 try? await client.delete(id: spec.name)
