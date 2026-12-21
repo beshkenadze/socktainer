@@ -12,7 +12,7 @@ final class VolumeCopyUpTests {
     private let logger = Logger(label: "test")
 
     @Test("a fresh volume counts as empty, one with contents does not")
-    func recognisesAnEmptyVolume() throws {
+    func recognisesAnEmptyVolume() async throws {
         let fixture = CopyUpFixture()
         defer { fixture.cleanUp() }
 
@@ -23,7 +23,7 @@ final class VolumeCopyUpTests {
             try formatter.create(path: FilePath("/data"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o755))
             try fixture.writeFile(formatter, "/data/seed.txt", "hello\n", mode: 0o640)
         }
-        try VolumeCopyUp.populate(
+        try await VolumeCopyUp.populate(
             volumeImagePath: fixture.volume.path, fromRootfs: fixture.rootfs.path,
             sourcePath: "/data", logger: logger)
 
@@ -31,7 +31,7 @@ final class VolumeCopyUpTests {
     }
 
     @Test("contents, ownership and permissions arrive at the volume root")
-    func copiesOwnershipAndPermissions() throws {
+    func copiesOwnershipAndPermissions() async throws {
         let fixture = CopyUpFixture()
         defer { fixture.cleanUp() }
         try fixture.makeVolume()
@@ -42,7 +42,7 @@ final class VolumeCopyUpTests {
             try fixture.writeFile(formatter, "/data/seed.txt", "hello\n", mode: 0o640, uid: 1000, gid: 1000)
         }
 
-        try VolumeCopyUp.populate(
+        try await VolumeCopyUp.populate(
             volumeImagePath: fixture.volume.path, fromRootfs: fixture.rootfs.path,
             sourcePath: "/data", logger: logger)
 
@@ -59,7 +59,7 @@ final class VolumeCopyUpTests {
     }
 
     @Test("the rebuild leaves no /lost+found behind")
-    func dropsLostAndFound() throws {
+    func dropsLostAndFound() async throws {
         let fixture = CopyUpFixture()
         defer { fixture.cleanUp() }
         try fixture.makeVolume()
@@ -70,7 +70,7 @@ final class VolumeCopyUpTests {
         try fixture.makeRootfs { formatter in
             try formatter.create(path: FilePath("/data"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o755))
         }
-        try VolumeCopyUp.populate(
+        try await VolumeCopyUp.populate(
             volumeImagePath: fixture.volume.path, fromRootfs: fixture.rootfs.path,
             sourcePath: "/data", logger: logger)
 
@@ -88,7 +88,7 @@ final class VolumeCopyUpTests {
             EXT4.JournalConfig(defaultMode: .journal),
             EXT4.JournalConfig(),
         ])
-    func keepsJournal(journal: EXT4.JournalConfig?) throws {
+    func keepsJournal(journal: EXT4.JournalConfig?) async throws {
         let fixture = CopyUpFixture()
         defer { fixture.cleanUp() }
         try fixture.makeVolume(journal: journal)
@@ -102,7 +102,7 @@ final class VolumeCopyUpTests {
         let size = try fixture.volume.resourceValues(forKeys: [.fileSizeKey]).fileSize
         #expect((before.featureCompat & 4 != 0) == (journal != nil))
         for source in ["/missing", "/data"] {
-            try VolumeCopyUp.populate(
+            try await VolumeCopyUp.populate(
                 volumeImagePath: fixture.volume.path, fromRootfs: fixture.rootfs.path,
                 sourcePath: source, logger: logger)
             let reader = try EXT4.EXT4Reader(blockDevice: path)
@@ -119,7 +119,7 @@ final class VolumeCopyUpTests {
     }
 
     @Test("nested directories and symlinks survive the copy")
-    func copiesTreeAndSymlinks() throws {
+    func copiesTreeAndSymlinks() async throws {
         let fixture = CopyUpFixture()
         defer { fixture.cleanUp() }
         try fixture.makeVolume()
@@ -136,7 +136,7 @@ final class VolumeCopyUpTests {
         let sourceReader = try EXT4.EXT4Reader(blockDevice: FilePath(fixture.rootfs.path))
         #expect(try sourceReader.listDirectory(FilePath("/data")).contains("link"))
 
-        try VolumeCopyUp.populate(
+        try await VolumeCopyUp.populate(
             volumeImagePath: fixture.volume.path, fromRootfs: fixture.rootfs.path,
             sourcePath: "/data", logger: logger)
 
@@ -147,7 +147,7 @@ final class VolumeCopyUpTests {
     }
 
     @Test("a file larger than one read buffer arrives whole")
-    func copiesLargeFileInChunks() throws {
+    func copiesLargeFileInChunks() async throws {
         let fixture = CopyUpFixture()
         defer { fixture.cleanUp() }
         try fixture.makeVolume()
@@ -157,7 +157,7 @@ final class VolumeCopyUpTests {
             try fixture.writeFile(formatter, "/data/big.bin", payload, mode: 0o644)
         }
 
-        try VolumeCopyUp.populate(
+        try await VolumeCopyUp.populate(
             volumeImagePath: fixture.volume.path, fromRootfs: fixture.rootfs.path,
             sourcePath: "/data", logger: logger)
 
@@ -166,7 +166,7 @@ final class VolumeCopyUpTests {
     }
 
     @Test("a second name for a file stays a hard link, not a second copy")
-    func copiesHardLinksAsLinks() throws {
+    func copiesHardLinksAsLinks() async throws {
         let fixture = CopyUpFixture()
         defer { fixture.cleanUp() }
         try fixture.makeVolume()
@@ -176,7 +176,7 @@ final class VolumeCopyUpTests {
             try formatter.link(link: FilePath("/data/second.txt"), target: FilePath("/data/original.txt"))
         }
 
-        try VolumeCopyUp.populate(
+        try await VolumeCopyUp.populate(
             volumeImagePath: fixture.volume.path, fromRootfs: fixture.rootfs.path,
             sourcePath: "/data", logger: logger)
 
@@ -189,7 +189,7 @@ final class VolumeCopyUpTests {
     }
 
     @Test("an image with nothing at the mount path still yields a usable volume")
-    func handlesMissingSourcePath() throws {
+    func handlesMissingSourcePath() async throws {
         let fixture = CopyUpFixture()
         defer { fixture.cleanUp() }
         try fixture.makeVolume()
@@ -197,7 +197,7 @@ final class VolumeCopyUpTests {
             try formatter.create(path: FilePath("/other"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o755))
         }
 
-        try VolumeCopyUp.populate(
+        try await VolumeCopyUp.populate(
             volumeImagePath: fixture.volume.path, fromRootfs: fixture.rootfs.path,
             sourcePath: "/data", logger: logger)
 
@@ -207,7 +207,7 @@ final class VolumeCopyUpTests {
     }
 
     @Test("copying a file reads its source once per MiB, not once per 4 KiB block")
-    func readsSourceOncePerMiB() throws {
+    func readsSourceOncePerMiB() async throws {
         let fixture = CopyUpFixture()
         defer { fixture.cleanUp() }
         try fixture.makeVolume(size: 16 * 1024 * 1024)
@@ -218,7 +218,7 @@ final class VolumeCopyUpTests {
         }
         let sourceReads = ReadCounter()
 
-        try VolumeCopyUp.populate(
+        try await VolumeCopyUp.populate(
             volumeImagePath: fixture.volume.path, fromRootfs: fixture.rootfs.path,
             sourcePath: "/data", logger: logger,
             fileContents: { reader, path, size in
@@ -231,7 +231,7 @@ final class VolumeCopyUpTests {
     }
 
     @Test("files sized around the read buffer boundary arrive byte for byte")
-    func copiesBufferBoundarySizesExactly() throws {
+    func copiesBufferBoundarySizesExactly() async throws {
         let fixture = CopyUpFixture()
         defer { fixture.cleanUp() }
         try fixture.makeVolume(size: 16 * 1024 * 1024)
@@ -251,7 +251,7 @@ final class VolumeCopyUpTests {
             }
         }
 
-        try VolumeCopyUp.populate(
+        try await VolumeCopyUp.populate(
             volumeImagePath: fixture.volume.path, fromRootfs: fixture.rootfs.path,
             sourcePath: "/data", logger: logger)
 

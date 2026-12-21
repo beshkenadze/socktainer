@@ -695,6 +695,8 @@ struct ClientContainerService: ClientContainerProtocol {
         // `docker compose up`) parked its pipes; boot with them so its stream gets the output.
         // Claimed before anything can fail, so every failure below reaches the waiting attach.
         try ClusterNodeGuard.refuse(container)
+        let finishVolumeStart = VolumeImageWrites.beginStart(id: container.id)
+        defer { finishVolumeStart() }
         let attached = await PendingAttachStart.shared.claim(containerId: container.id)
         let hexContainerId = DockerContainerID.hexId(for: container)
 

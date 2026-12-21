@@ -2,6 +2,7 @@ import ContainerResource
 import ContainerizationEXT4
 import Foundation
 import Logging
+import Synchronization
 import SystemPackage
 import Testing
 
@@ -30,7 +31,7 @@ import Testing
         return (dir, path)
     }
 
-    @Test func copyUpUsesTheSelectedRuntimeRoot() throws {
+    @Test func copyUpUsesTheSelectedRuntimeRoot() async throws {
         let (root, source) = try image(with: ["/data/seed"])
         defer { try? FileManager.default.removeItem(at: root) }
         let readerBefore = try EXT4.EXT4Reader(blockDevice: FilePath(source.path))
@@ -45,11 +46,73 @@ import Testing
         try JSONEncoder().encode(config).write(to: bundle.appendingPathComponent("runtime-configuration.json"))
 
         let writer = VolumeImageWrites.Production(logger: logger, appRoot: root)
-        let failures = writer.copyUp([(source: destination.path, destination: "/data")], into: container)
+        let failures = await writer.copyUp([(source: destination.path, destination: "/data")], into: container, beforeReplace: {})
         try #require(failures.isEmpty)
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(destination.path))
         #expect(try reader.readFile(at: FilePath("/seed")) == Data("data".utf8))
         #expect(!reader.exists(FilePath("/lost+found")))
+    }
+
+    private enum Peer: CaseIterable {
+        case stopped, runningDuringCopy, bootstrappingDuringCopy, ownSnapshot
+    }
+
+    @Test(arguments: Peer.allCases)
+    private func copyUpChecksUsersAtReplacement(_ scenario: Peer) async throws {
+        let (root, source) = try image(with: ["/data/seed"])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (dir, destination) = try image(with: [])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let before = try Data(contentsOf: destination)
+        let id = UUID().uuidString
+        let peerID = UUID().uuidString
+        let mount = Filesystem.volume(name: "v", format: "ext4", source: destination.path, destination: "/data", options: [])
+        func snapshot(_ id: String, status: RuntimeStatus) throws -> ContainerSnapshot {
+            var result = try makeContainerSnapshot(nativeId: id, networks: [], labels: [:], status: status)
+            result.configuration.mounts = [mount]
+            return result
+        }
+        let container = try snapshot(id, status: .stopped)
+        let initial = try snapshot(scenario == .ownSnapshot ? id : peerID, status: scenario == .ownSnapshot ? .unknown : .stopped)
+        let running = try snapshot(peerID, status: .running)
+        let bundle = root.appendingPathComponent("containers/\(id)")
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        try JSONEncoder().encode(["containerRootFilesystem": ["source": source.path]])
+            .write(to: bundle.appendingPathComponent("runtime-configuration.json"))
+
+        let reads = Mutex(0)
+        let finishStart = Mutex<(@Sendable () -> Void)?>(nil)
+        defer { finishStart.withLock { $0?() } }
+        let volume = VolumeImageWrites.Volume(name: "v", source: destination.path, destination: "/data", labels: [:], noCopy: false)
+        let result = try await VolumeImageWrites.create(
+            volumes: [volume], mergedEnv: [],
+            listContainers: {
+                let read = reads.withLock {
+                    $0 += 1
+                    return $0
+                }
+                // During copy-up, a new runtime snapshot can still say stopped while bootstrap is open.
+                if read == 2, scenario == .bootstrappingDuringCopy {
+                    finishStart.withLock { $0 = VolumeImageWrites.beginStart(id: peerID) }
+                }
+                if read == 1, scenario == .runningDuringCopy || scenario == .bootstrappingDuringCopy {
+                    return []
+                }
+                return [read == 2 && scenario == .runningDuringCopy ? running : initial]
+            },
+            nativeCreate: { container }, writer: VolumeImageWrites.Production(logger: logger, appRoot: root), logger: logger)
+
+        #expect(reads.withLock { $0 } == 2)
+        switch scenario {
+        case .runningDuringCopy, .bootstrappingDuringCopy:
+            #expect(try Data(contentsOf: destination) == before)
+            #expect(result.warnings.first?.contains("active or starting") == true)
+        case .stopped, .ownSnapshot:
+            let reader = try EXT4.EXT4Reader(blockDevice: FilePath(destination.path))
+            #expect(try reader.readFile(at: FilePath("/seed")) == Data("data".utf8))
+            #expect(result.warnings.isEmpty)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["volume.img"])
     }
 
     // MARK: D-1
@@ -115,9 +178,7 @@ import Testing
 
     private func config(_ id: String, _ mounts: [Filesystem]) -> (id: String, mounts: [Filesystem]) { (id, mounts) }
 
-    /// Copy-up replaces the image; it may do that only while no other container configuration
-    /// names the volume, by name or by its image path, in any state. The runtime's status does
-    /// not prove that a container has let go of its disks.
+    /// Match active users by volume name or backing image, excluding the container being created.
     @Test func copyUpSkipsAVolumeThatAnotherContainerNames() {
         let v = Filesystem.volume(name: "shared", format: "ext4", source: "/vols/shared/volume.img", destination: "/data", options: [])
         let other = Filesystem.volume(name: "other", format: "ext4", source: "/vols/other/volume.img", destination: "/x", options: [])
@@ -128,7 +189,7 @@ import Testing
 
         // Only the new container names it: copy-up goes ahead.
         #expect(mayWrite(VolumeImageWriters.named(by: [config("new", [v]), config("a", [other])], except: "new")))
-        // Another container (stopped or running, it does not matter) names it by name.
+        // Another active container names it by name.
         #expect(!mayWrite(VolumeImageWriters.named(by: [config("new", [v]), config("a", [v])], except: "new")))
         // Another container names the same image as a block device.
         #expect(!mayWrite(VolumeImageWriters.named(by: [config("new", [v]), config("b", [alias])], except: "new")))

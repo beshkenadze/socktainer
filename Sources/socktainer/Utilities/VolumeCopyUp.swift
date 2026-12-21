@@ -50,8 +50,9 @@ enum VolumeCopyUp {
     static func populateInOrder(
         _ mounts: [(source: String, destination: String)],
         fromRootfs rootfs: String,
-        logger: Logger
-    ) -> [String: Failure] {
+        logger: Logger,
+        beforeReplace: () async throws -> Void = {}
+    ) async -> [String: Failure] {
         var failures: [String: Failure] = [:]
         var prepared = Set<String>()
         for mount in mounts {
@@ -69,7 +70,8 @@ enum VolumeCopyUp {
                 break
             }
             do {
-                try populate(volumeImagePath: mount.source, fromRootfs: rootfs, sourcePath: mount.destination, logger: logger)
+                try await populate(
+                    volumeImagePath: mount.source, fromRootfs: rootfs, sourcePath: mount.destination, logger: logger, beforeReplace: beforeReplace)
                 prepared.insert(mount.source)
                 failures[mount.source] = nil
             } catch {
@@ -99,8 +101,9 @@ enum VolumeCopyUp {
         fromRootfs rootfsPath: String,
         sourcePath: String,
         logger: Logger,
-        fileContents: FileContents = ext4FileContents
-    ) throws {
+        fileContents: FileContents = ext4FileContents,
+        beforeReplace: () async throws -> Void = {}
+    ) async throws {
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath))
         let source = FilePath(sourcePath.hasPrefix("/") ? sourcePath : "/\(sourcePath)")
 
@@ -110,7 +113,7 @@ enum VolumeCopyUp {
             if inode.isDirectory { rootInode = inode }
         }
 
-        try VolumeImageReplacement.replace(imagePath: volumeImagePath) { formatter in
+        try await VolumeImageReplacement.replace(imagePath: volumeImagePath, beforeReplace: beforeReplace) { formatter in
             if let rootInode {
                 let fileBuffer = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: fileCopyBufferSize)
                 defer { fileBuffer.deallocate() }

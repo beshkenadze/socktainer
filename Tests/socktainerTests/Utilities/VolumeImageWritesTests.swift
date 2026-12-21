@@ -31,7 +31,9 @@ import Testing
             verdicts[imagePath] ?? .doubtful("unknown image")
         }
 
-        func copyUp(_ volumes: [(source: String, destination: String)], into container: ContainerSnapshot) -> [String: VolumeCopyUp.Failure] {
+        func copyUp(
+            _ volumes: [(source: String, destination: String)], into container: ContainerSnapshot, beforeReplace: () async throws -> Void
+        ) async -> [String: VolumeCopyUp.Failure] {
             for volume in volumes {
                 record("copy-up \(volume.source) from \(volume.destination)")
             }
@@ -39,12 +41,82 @@ import Testing
         }
     }
 
+    private final class OverlappingWriter: VolumeImageWrites.Writer {
+        let secondCreate: AsyncStream<Void>
+        let inCopy: Mutex<Int> = Mutex(0)
+        let copies: Mutex<Int> = Mutex(0)
+
+        init(secondCreate: AsyncStream<Void>) {
+            self.secondCreate = secondCreate
+        }
+
+        func verdict(imagePath: String) -> VolumeImageEligibility.Verdict {
+            copies.withLock { $0 == 0 ? .replaceable(hasLostFound: true) : .holdsData }
+        }
+
+        func copyUp(
+            _ mounts: [(source: String, destination: String)], into container: ContainerSnapshot, beforeReplace: () async throws -> Void
+        ) async -> [String: VolumeCopyUp.Failure] {
+            inCopy.withLock { $0 += 1 }
+            defer { inCopy.withLock { $0 -= 1 } }
+            if container.id == "first" {
+                for await _ in secondCreate { break }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            do {
+                try await beforeReplace()
+            } catch {
+                return [mounts[0].source: .init(reason: String(describing: error), verdict: .replaceable(hasLostFound: true))]
+            }
+            copies.withLock { $0 += 1 }
+            return [:]
+        }
+    }
+
+    @Test func parallelCreatesSeedOnce() async throws {
+        let first = try snapshot("first", mounts: [mount("shared")])
+        let second = try snapshot("second", mounts: [mount("shared")])
+        let snapshots = [first, second]
+        let (firstList, listing) = AsyncStream<Void>.makeStream()
+        let (secondCreate, creating) = AsyncStream<Void>.makeStream()
+        let writer = OverlappingWriter(secondCreate: secondCreate)
+        let original = volume("shared")
+        let alias = VolumeImageWrites.Volume(
+            name: original.name, source: "/vols/shared/./volume.img", destination: original.destination, labels: [:], noCopy: false)
+        let logger = self.logger
+
+        async let one = VolumeImageWrites.create(
+            volumes: [original], mergedEnv: [],
+            listContainers: {
+                listing.yield(())
+                return snapshots
+            },
+            nativeCreate: { first }, writer: writer, logger: logger)
+        async let two = VolumeImageWrites.create(
+            volumes: [alias], mergedEnv: [],
+            listContainers: {
+                #expect(writer.inCopy.withLock { $0 } == 0, "the second create listed while the first was copying")
+                return snapshots
+            },
+            nativeCreate: {
+                for await _ in firstList { break }
+                creating.yield(())
+                return second
+            },
+            writer: writer, logger: logger)
+
+        let results = try await (one, two)
+        #expect(results.0.warnings.isEmpty)
+        #expect(results.1.warnings.isEmpty)
+        #expect(writer.copies.withLock { $0 } == 1)
+    }
+
     private func volume(_ name: String, at destination: String = "/data", noCopy: Bool = false) -> VolumeImageWrites.Volume {
         VolumeImageWrites.Volume(name: name, source: "/vols/\(name)/volume.img", destination: destination, labels: [:], noCopy: noCopy)
     }
 
-    private func snapshot(_ id: String, mounts: [Filesystem] = []) throws -> ContainerSnapshot {
-        var snapshot = try makeContainerSnapshot(nativeId: id, networks: [], labels: [:])
+    private func snapshot(_ id: String, mounts: [Filesystem] = [], status: RuntimeStatus = .stopped) throws -> ContainerSnapshot {
+        var snapshot = try makeContainerSnapshot(nativeId: id, networks: [], labels: [:], status: status)
         snapshot.configuration.mounts = mounts
         return snapshot
     }
@@ -121,8 +193,8 @@ import Testing
     @Test("no write to a volume that another container names, by name or as a block device, and a warning")
     func namedElsewhereMeansNoWrite() async throws {
         let v = volume("shared")
-        let byName = try snapshot("other", mounts: [mount("shared")])
-        let byPath = try snapshot("alias", mounts: [.block(format: "ext4", source: v.source, destination: "/y", options: [])])
+        let byName = try snapshot("other", mounts: [mount("shared")], status: .running)
+        let byPath = try snapshot("alias", mounts: [.block(format: "ext4", source: v.source, destination: "/y", options: [])], status: .stopping)
         for holder in [byName, byPath] {
             let recorder = Recorder([v.source: .replaceable(hasLostFound: true)])
             let warnings = try await run([v], recorder: recorder, lists: [[holder]])
