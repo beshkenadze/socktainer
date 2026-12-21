@@ -1162,8 +1162,9 @@ extension ContainerCreateRoute {
         _ candidates: [(source: String, destination: String)],
         for container: ContainerSnapshot,
         appRoot: URL,
-        logger: Logger
-    ) -> [String: VolumeCopyUp.Failure] {
+        logger: Logger,
+        beforeReplace: () async throws -> Void
+    ) async -> [String: VolumeCopyUp.Failure] {
         guard !candidates.isEmpty else { return [:] }
         guard let rootfs = VolumeCopyUp.imageFilesystem(containerId: container.id, appSupportPath: appRoot) else {
             let reason = "the container's image file system could not be found"
@@ -1172,7 +1173,7 @@ extension ContainerCreateRoute {
                 uniquingKeysWith: { first, _ in first })
         }
 
-        return VolumeCopyUp.populateInOrder(candidates, fromRootfs: rootfs.path, logger: logger)
+        return await VolumeCopyUp.populateInOrder(candidates, fromRootfs: rootfs.path, logger: logger, beforeReplace: beforeReplace)
     }
 
     static func makeCreateEvent(for container: ContainerSnapshot) -> DockerEvent {

@@ -19,7 +19,9 @@ enum VolumeImageReplacement {
 
     /// Builds the new image with `build`, which gets a formatter for an empty file system with
     /// `/lost+found`, of the old image's size.
-    static func replace(imagePath: String, build: (EXT4.Formatter) throws -> Void) throws {
+    static func replace(
+        imagePath: String, beforeReplace: () async throws -> Void, build: (EXT4.Formatter) throws -> Void
+    ) async throws {
         try requireReplaceable(imagePath)
 
         let attributes = try FileManager.default.attributesOfItem(atPath: imagePath)
@@ -40,7 +42,8 @@ enum VolumeImageReplacement {
         try build(formatter)
         try formatter.close()
 
-        // The build can take a while: check again right before the old image goes away.
+        // The build can take a while: recheck the users and image before the old image goes away.
+        try await beforeReplace()
         try requireReplaceable(imagePath)
         _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging)
         placed = true

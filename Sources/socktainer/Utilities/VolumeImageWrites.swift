@@ -1,6 +1,7 @@
 import ContainerResource
 import Foundation
 import Logging
+import Synchronization
 
 /// The host-side writes to volume images that a container create makes: the copy-up, and nothing
 /// else. It happens after the native create has succeeded, so a create that the runtime refuses
@@ -14,11 +15,57 @@ import Logging
 /// without `/lost+found`. A mount with `nocopy` is never a candidate: the volume is not touched
 /// for it, as in Docker.
 ///
-/// A copy-up needs the container list, read after the native create (three attempts): no write to
-/// a volume that another container configuration names (by volume name or image path), and none
-/// when the list cannot be read. Every wanted copy-up that does not happen gives a create warning
-/// that says why. A volume that holds data is not touched and gives no warning.
+/// Copy-up serializes the decision and replacement for each backing image. It checks for
+/// active users after native create and again before replacement, and skips writes when
+/// the container list is unavailable. A volume that holds data is left without a warning.
 enum VolumeImageWrites {
+    private actor Admission {
+        private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+        func withImage<T: Sendable>(_ path: String, _ operation: @Sendable () async -> T) async -> T {
+            await acquire(path)
+            defer { release(path) }
+            return await operation()
+        }
+
+        private func acquire(_ path: String) async {
+            if waiters[path] == nil {
+                waiters[path] = []
+            } else {
+                await withCheckedContinuation { waiters[path, default: []].append($0) }
+            }
+        }
+
+        private func release(_ path: String) {
+            if waiters[path]?.isEmpty == false {
+                waiters[path]?.removeFirst().resume()
+            } else {
+                waiters.removeValue(forKey: path)
+            }
+        }
+    }
+
+    private static let admission = Admission()
+    private static let starts = Mutex<[String: Int]>([:])
+
+    /// The runtime can report stopped while bootstrap has the volume open.
+    static func beginStart(id: String) -> @Sendable () -> Void {
+        starts.withLock { $0[id, default: 0] += 1 }
+        return {
+            starts.withLock {
+                if let count = $0[id], count > 1 {
+                    $0[id] = count - 1
+                } else {
+                    $0.removeValue(forKey: id)
+                }
+            }
+        }
+    }
+
+    static func isStarting(id: String) -> Bool {
+        starts.withLock { $0[id] != nil }
+    }
+
     /// An ext4 volume that the new container mounts.
     struct Volume: Equatable, Sendable {
         let name: String
@@ -34,7 +81,9 @@ enum VolumeImageWrites {
         func verdict(imagePath: String) -> VolumeImageEligibility.Verdict
         /// Copies up each mount in order, judging each again right before its write; returns why
         /// each volume that was not prepared was not, keyed by its image path.
-        func copyUp(_ mounts: [(source: String, destination: String)], into container: ContainerSnapshot) -> [String: VolumeCopyUp.Failure]
+        func copyUp(
+            _ mounts: [(source: String, destination: String)], into container: ContainerSnapshot, beforeReplace: () async throws -> Void
+        ) async -> [String: VolumeCopyUp.Failure]
     }
 
     struct Production: Writer {
@@ -45,8 +94,10 @@ enum VolumeImageWrites {
             VolumeImageEligibility.check(imagePath: imagePath)
         }
 
-        func copyUp(_ mounts: [(source: String, destination: String)], into container: ContainerSnapshot) -> [String: VolumeCopyUp.Failure] {
-            ContainerCreateRoute.populateEmptyVolumes(mounts, for: container, appRoot: appRoot, logger: logger)
+        func copyUp(
+            _ mounts: [(source: String, destination: String)], into container: ContainerSnapshot, beforeReplace: () async throws -> Void
+        ) async -> [String: VolumeCopyUp.Failure] {
+            await ContainerCreateRoute.populateEmptyVolumes(mounts, for: container, appRoot: appRoot, logger: logger, beforeReplace: beforeReplace)
         }
     }
 
@@ -113,7 +164,7 @@ enum VolumeImageWrites {
     static func create(
         volumes: [Volume],
         mergedEnv: [String],
-        listContainers: () async throws -> [ContainerSnapshot],
+        listContainers: @Sendable () async throws -> [ContainerSnapshot],
         nativeCreate: () async throws -> ContainerSnapshot,
         writer: Writer,
         logger: Logger
@@ -131,70 +182,56 @@ enum VolumeImageWrites {
         }
 
         var warnings: [String] = []
-        var candidates: [(name: String, source: String, copyTo: [String], verdict: VolumeImageEligibility.Verdict)] = []
         // A relative PGDATA depends on the working directory: it is not compared.
         let pgdata = pgdata(mergedEnv).flatMap { $0.hasPrefix("/") ? normalised($0) : nil }
         for source in order {
-            let mounts = mountsOf[source] ?? []
-            guard let name = mounts.first?.name else {
-                continue
-            }
-            let verdict = writer.verdict(imagePath: source)
-            if case .holdsData = verdict {
-                continue
-            }
-            let copyTo = mounts.filter { !$0.noCopy }.map(\.destination)
-            guard !copyTo.isEmpty else {
-                // Only nocopy mounts: not touched. A Postgres data directory at a mount path
-                // refuses /lost+found.
-                if case .replaceable(hasLostFound: true) = verdict, let pgdata,
-                    mounts.contains(where: { normalised($0.destination) == pgdata })
-                {
-                    warnings.append(notPrepared(name, copyTo: [], reason: "nocopy is set", verdict: verdict))
-                }
-                continue
-            }
-            if case .doubtful(let reason) = verdict {
-                warnings.append(notPrepared(name, copyTo: copyTo, reason: "its image could not be judged: \(reason)", verdict: verdict))
-                continue
-            }
-            candidates.append((name, source, copyTo, verdict))
-        }
+            guard let mounts = mountsOf[source], let name = mounts.first?.name else { continue }
+            let path = VolumeImageWriters.normalized(source)
+            let warning: String? = await admission.withImage(path) {
+                let verdict = writer.verdict(imagePath: source)
+                if case .holdsData = verdict { return nil }
 
-        if !candidates.isEmpty {
-            var list: [ContainerSnapshot]?
-            for attempt in 1...listAttempts where list == nil {
-                list = try? await listContainers()
-                if list == nil, attempt < listAttempts {
-                    try? await Task.sleep(for: listPause)
+                let copyTo = mounts.filter { !$0.noCopy }.map(\.destination)
+                guard !copyTo.isEmpty else {
+                    if case .replaceable(hasLostFound: true) = verdict, let pgdata,
+                        mounts.contains(where: { normalised($0.destination) == pgdata })
+                    {
+                        return notPrepared(name, copyTo: [], reason: "nocopy is set", verdict: verdict)
+                    }
+                    return nil
                 }
-            }
-            let named = list.map { VolumeImageWriters.named(by: $0, except: container.id) }
-            var targets: [(name: String, source: String, copyTo: [String], verdict: VolumeImageEligibility.Verdict)] = []
-            for candidate in candidates {
-                guard let named else {
-                    warnings.append(
-                        notPrepared(candidate.name, copyTo: candidate.copyTo, reason: "the container list could not be read", verdict: candidate.verdict))
-                    continue
+                if case .doubtful(let reason) = verdict {
+                    return notPrepared(name, copyTo: copyTo, reason: "its image could not be judged: \(reason)", verdict: verdict)
                 }
-                guard VolumeImageWriters.mayWrite(name: candidate.name, source: candidate.source, named: named) else {
-                    warnings.append(
-                        notPrepared(
-                            candidate.name, copyTo: candidate.copyTo, reason: "another container names it, in any state", verdict: candidate.verdict))
-                    continue
-                }
-                targets.append(candidate)
-            }
-            if !targets.isEmpty {
-                let allowed = Set(targets.map(\.source))
-                let mounts = volumes.filter { !$0.noCopy && allowed.contains($0.source) }
-                let failures = writer.copyUp(mounts.map { (source: $0.source, destination: $0.destination) }, into: container)
-                for target in targets {
-                    if let failure = failures[target.source] {
-                        warnings.append(notPrepared(target.name, copyTo: target.copyTo, reason: failure.reason, verdict: failure.verdict))
+
+                func checkUsers() async throws {
+                    var list: [ContainerSnapshot]?
+                    for attempt in 1...listAttempts where list == nil {
+                        list = try? await listContainers()
+                        if list == nil, attempt < listAttempts {
+                            try? await Task.sleep(for: listPause)
+                        }
+                    }
+                    guard let list else {
+                        throw VolumeImageReplacement.Refused(reason: "the container list could not be read")
+                    }
+                    let named = VolumeImageWriters.named(by: list, except: container.id)
+                    guard mounts.allSatisfy({ VolumeImageWriters.mayWrite(name: $0.name, source: source, named: named) }) else {
+                        throw VolumeImageReplacement.Refused(reason: "another container names it and is active or starting")
                     }
                 }
+
+                do {
+                    try await checkUsers()
+                } catch {
+                    return notPrepared(name, copyTo: copyTo, reason: String(describing: error), verdict: verdict)
+                }
+                let failures = await writer.copyUp(copyTo.map { (source, $0) }, into: container, beforeReplace: checkUsers)
+                return failures[source].map {
+                    notPrepared(name, copyTo: copyTo, reason: $0.reason, verdict: $0.verdict)
+                }
             }
+            if let warning { warnings.append(warning) }
         }
         for warning in warnings {
             logger.warning("[volume-prepare] \(warning)")

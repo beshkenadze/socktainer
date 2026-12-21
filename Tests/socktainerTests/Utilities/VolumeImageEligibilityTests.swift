@@ -122,14 +122,14 @@ import Testing
     }
 
     @Test("mounts of one volume in order: a first mount over an absent path does not stop the next from seeding it")
-    func absentSourceThenSeed() throws {
+    func absentSourceThenSeed() async throws {
         let scratch = try Scratch()
         let image = scratch.path("volume.img")
         let source = scratch.path("rootfs.ext4")
         try formatted(image)
         try rootfs(source)
 
-        let failures = VolumeCopyUp.populateInOrder(
+        let failures = await VolumeCopyUp.populateInOrder(
             [(source: image, destination: "/nope"), (source: image, destination: "/data")], fromRootfs: source, logger: logger)
 
         #expect(failures.isEmpty)
@@ -137,14 +137,14 @@ import Testing
     }
 
     @Test("mounts of one volume in order: after a failed copy-up the next mount still prepares the volume")
-    func failedCopyUpThenNext() throws {
+    func failedCopyUpThenNext() async throws {
         let scratch = try Scratch()
         let image = scratch.path("volume.img")
         let source = scratch.path("rootfs.ext4")
         try formatted(image)
         try rootfs(source)
 
-        let failures = VolumeCopyUp.populateInOrder(
+        let failures = await VolumeCopyUp.populateInOrder(
             [(source: image, destination: "/bad"), (source: image, destination: "/nope")], fromRootfs: source, logger: logger)
 
         #expect(failures.isEmpty)
@@ -153,21 +153,21 @@ import Testing
     }
 
     @Test("mounts of one volume in order: a volume that an earlier mount filled is skipped, and a lone failure is reported")
-    func filledVolumeIsSkipped() throws {
+    func filledVolumeIsSkipped() async throws {
         let scratch = try Scratch()
         let image = scratch.path("volume.img")
         let source = scratch.path("rootfs.ext4")
         try formatted(image)
         try rootfs(source)
 
-        var failures = VolumeCopyUp.populateInOrder(
+        var failures = await VolumeCopyUp.populateInOrder(
             [(source: image, destination: "/data"), (source: image, destination: "/bad")], fromRootfs: source, logger: logger)
         #expect(failures.isEmpty)
         #expect(try rootEntries(image) == ["seed"])
 
         let other = scratch.path("other.img")
         try formatted(other)
-        failures = VolumeCopyUp.populateInOrder([(source: other, destination: "/bad")], fromRootfs: source, logger: logger)
+        failures = await VolumeCopyUp.populateInOrder([(source: other, destination: "/bad")], fromRootfs: source, logger: logger)
         #expect(failures[other]?.reason.hasPrefix("the copy-up failed") == true)
         #expect(failures[other]?.verdict == .replaceable(hasLostFound: true))
         #expect(try rootEntries(other) == ["lost+found"])
@@ -176,7 +176,7 @@ import Testing
     // MARK: The writers leave every image that is not shown to be empty and clean as it is.
 
     @Test("invalid journal metadata leaves the original volume untouched", arguments: [UInt8(0), 255])
-    func refusesInvalidJournalSize(highByte: UInt8) throws {
+    func refusesInvalidJournalSize(highByte: UInt8) async throws {
         let scratch = try Scratch()
         let image = scratch.path("volume.img")
         let formatter = try EXT4.Formatter(
@@ -186,8 +186,8 @@ import Testing
         try patchSuperblock(image, offset: 0x10C + 15 * 4, bytes: [0, 0, 0, highByte, 0, 0, 0, 0])
         let before = try state(image)
 
-        #expect(throws: VolumeImageReplacement.Refused.self) {
-            try VolumeImageReplacement.replace(imagePath: image) { _ in
+        await #expect(throws: VolumeImageReplacement.Refused.self) {
+            try await VolumeImageReplacement.replace(imagePath: image, beforeReplace: {}) { _ in
                 Issue.record("Rebuilding started with an invalid journal size")
             }
         }
@@ -195,7 +195,7 @@ import Testing
     }
 
     @Test("the copy-up leaves the image as it is", arguments: Shape.allCases)
-    func copyUpRefuses(_ shape: Shape) throws {
+    func copyUpRefuses(_ shape: Shape) async throws {
         let scratch = try Scratch()
         let image = scratch.path("volume.img")
         let source = scratch.path("rootfs.ext4")
@@ -203,7 +203,7 @@ import Testing
         try rootfs(source)
         let before = try state(image)
 
-        try? VolumeCopyUp.populate(volumeImagePath: image, fromRootfs: source, sourcePath: "/data", logger: logger)
+        try? await VolumeCopyUp.populate(volumeImagePath: image, fromRootfs: source, sourcePath: "/data", logger: logger)
 
         #expect(try state(image) == before, "\(shape): the image was written")
     }
@@ -237,7 +237,7 @@ import Testing
     }
 
     @Test("the copy-up fills an empty volume from the image")
-    func copyUpFillsAnEmptyImage() throws {
+    func copyUpFillsAnEmptyImage() async throws {
         let scratch = try Scratch()
         let image = scratch.path("volume.img")
         let source = scratch.path("rootfs.ext4")
@@ -250,7 +250,7 @@ import Testing
         try Data("user data".utf8).write(to: URL(fileURLWithPath: lookalike).appendingPathComponent("keep"))
         let before = try state(image)
 
-        try VolumeCopyUp.populate(volumeImagePath: image, fromRootfs: source, sourcePath: "/data", logger: logger)
+        try await VolumeCopyUp.populate(volumeImagePath: image, fromRootfs: source, sourcePath: "/data", logger: logger)
 
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(image))
         #expect(try reader.listDirectory(FilePath("/")).filter { $0 != "." && $0 != ".." } == ["seed"])
@@ -261,14 +261,14 @@ import Testing
     }
 
     @Test("a copy-up from a path that the image does not have leaves an empty volume without /lost+found")
-    func copyUpWithoutSourceEmptiesTheVolume() throws {
+    func copyUpWithoutSourceEmptiesTheVolume() async throws {
         let scratch = try Scratch()
         let image = scratch.path("volume.img")
         let source = scratch.path("rootfs.ext4")
         try formatted(image)
         try rootfs(source)
 
-        try VolumeCopyUp.populate(volumeImagePath: image, fromRootfs: source, sourcePath: "/missing", logger: logger)
+        try await VolumeCopyUp.populate(volumeImagePath: image, fromRootfs: source, sourcePath: "/missing", logger: logger)
 
         #expect(VolumeImageEligibility.check(imagePath: image) == .replaceable(hasLostFound: false))
     }
@@ -318,7 +318,7 @@ import Testing
     }
 
     @Test("the copy-up still rebuilds a default mke2fs volume")
-    func copyUpRebuildsAnMke2fsVolume() throws {
+    func copyUpRebuildsAnMke2fsVolume() async throws {
         let fixture = try #require(Self.volumeFixtures.first { $0.hasPrefix("mke2fs-default") })
         let scratch = try Scratch()
         let image = scratch.path("volume.img")
@@ -326,7 +326,7 @@ import Testing
         try restore(fixture, into: image)
         try rootfs(source)
 
-        try VolumeCopyUp.populate(volumeImagePath: image, fromRootfs: source, sourcePath: "/data", logger: logger)
+        try await VolumeCopyUp.populate(volumeImagePath: image, fromRootfs: source, sourcePath: "/data", logger: logger)
 
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(image))
         #expect(try reader.listDirectory(FilePath("/")).filter { $0 != "." && $0 != ".." } == ["seed"])
